@@ -1,0 +1,488 @@
+// Package eval runs the walk-forward backtest: for each open day d in the
+// evaluation period it predicts with each method using only data before
+// d, and emits one record per prediction with the actual outcome.
+package eval
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/kajiLabTeam/stay-watch-predict/cmd/backtest/internal/legacy"
+	"github.com/kajiLabTeam/stay-watch-predict/days"
+	"github.com/kajiLabTeam/stay-watch-predict/gmm"
+	"github.com/kajiLabTeam/stay-watch-predict/rate"
+	"github.com/kajiLabTeam/stay-watch-predict/session"
+)
+
+// Method names.
+const (
+	Legacy      = "legacy"       // current system: counts ÷ weeks × GMM
+	Layer12     = "layer12"      // plan: rate (layer 1) × GMM (layer 2)
+	WeekdayMean = "weekday-mean" // share of past open same-weekday days
+	LastWeek    = "last-week"    // same as the most recent open same weekday
+)
+
+// AllMethods lists every method.
+var AllMethods = []string{Legacy, Layer12, WeekdayMean, LastWeek}
+
+// Quantity names.
+const (
+	Presence      = "presence"       // person × 10 min: in the room at t
+	Activity      = "activity"       // activity/group × hour: going on in [H, H+1)
+	NoShow        = "noshow"         // person not arrived by H:00: will still arrive
+	TemporaryExit = "temporary_exit" // each exit: comes back the same day
+)
+
+// Stay is one stay from the backend's logs (start_at, end_at), in JST.
+type Stay struct {
+	User       int64
+	Start, End time.Time
+}
+
+// ActivityLog is one activity log from the slackbot, in JST.
+type ActivityLog struct {
+	Event  uint
+	Time   time.Time
+	Status session.Status
+}
+
+// Group is an activity group.
+type Group struct {
+	Name   string
+	Events []uint
+}
+
+// Dataset is everything the backtest reads.
+type Dataset struct {
+	Stays      []Stay
+	Closed     days.Set
+	Activities []ActivityLog
+	Groups     []Group
+}
+
+// Config controls a run.
+type Config struct {
+	// From and To are the first and last evaluation dates (inclusive).
+	From, To time.Time
+	Methods  []string
+	// TrainWeeks limits the history to the last K weeks before d; 0 uses
+	// everything.
+	TrainWeeks int
+	// ActiveWeeks: a person is evaluated on d only if they stayed at least
+	// once in the ActiveWeeks weeks before d.
+	ActiveWeeks int
+	Weighting   days.Weighting
+	Prior       rate.Prior
+	// FromHour and ToHour bound the evaluated hours: [FromHour, ToHour).
+	FromHour, ToHour int
+}
+
+// Record is one prediction with its outcome.
+type Record struct {
+	Method, Quantity, Subject string
+	Date                      time.Time
+	Minute                    int
+	Pred                      float64
+	Actual                    bool
+}
+
+// Run evaluates every open day in [cfg.From, cfg.To] and calls emit for
+// each record.
+func Run(ds Dataset, cfg Config, emit func(Record)) error {
+	if cfg.ToHour <= cfg.FromHour {
+		return fmt.Errorf("eval: empty hour range %d-%d", cfg.FromHour, cfg.ToHour)
+	}
+	people := groupStays(ds.Stays)
+	subjects := buildSubjects(ds.Activities, ds.Groups)
+	for _, d := range days.Open(cfg.From, days.Of(cfg.To).AddDate(0, 0, 1), ds.Closed) {
+		for _, p := range people {
+			evalPerson(p, d, ds.Closed, cfg, emit)
+		}
+		for _, s := range subjects {
+			evalSubject(s, d, ds.Closed, cfg, emit)
+		}
+	}
+	return nil
+}
+
+func has(methods []string, m string) bool { return slices.Contains(methods, m) }
+
+// ---- people ----
+
+type interval struct{ start, end float64 }
+
+type personDay struct {
+	ivs           []interval // sorted by start, cut at 24:00
+	visit, depart float64
+}
+
+type person struct {
+	id    string
+	first time.Time
+	byDay map[time.Time]*personDay
+	dates []time.Time // sorted
+}
+
+func groupStays(stays []Stay) []*person {
+	byUser := map[int64]*person{}
+	for _, s := range stays {
+		p := byUser[s.User]
+		if p == nil {
+			p = &person{byDay: map[time.Time]*personDay{}}
+			byUser[s.User] = p
+		}
+		d := days.Of(s.Start)
+		pd := p.byDay[d]
+		if pd == nil {
+			pd = &personDay{}
+			p.byDay[d] = pd
+		}
+		start := gmm.Minutes(s.Start)
+		end := 1440.0
+		if days.Of(s.End).Equal(d) {
+			end = gmm.Minutes(s.End)
+		}
+		pd.ivs = append(pd.ivs, interval{start, math.Max(start, end)})
+	}
+	ids := make([]int64, 0, len(byUser))
+	for id := range byUser {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]*person, 0, len(ids))
+	for i, id := range ids {
+		p := byUser[id]
+		p.id = fmt.Sprintf("u%03d", i+1)
+		for d, pd := range p.byDay {
+			sort.Slice(pd.ivs, func(a, b int) bool { return pd.ivs[a].start < pd.ivs[b].start })
+			pd.visit = pd.ivs[0].start
+			pd.depart = pd.ivs[0].end
+			for _, iv := range pd.ivs {
+				pd.depart = math.Max(pd.depart, iv.end)
+			}
+			p.dates = append(p.dates, d)
+		}
+		slices.SortFunc(p.dates, func(a, b time.Time) int { return a.Compare(b) })
+		p.first = p.dates[0]
+		out = append(out, p)
+	}
+	return out
+}
+
+func (pd *personDay) presentAt(t float64) bool {
+	if pd == nil {
+		return false
+	}
+	for _, iv := range pd.ivs {
+		if iv.start <= t && t < iv.end {
+			return true
+		}
+	}
+	return false
+}
+
+func historyStart(first, d time.Time, trainWeeks int) time.Time {
+	if trainWeeks > 0 {
+		if lo := d.AddDate(0, 0, -7*trainWeeks); lo.After(first) {
+			return lo
+		}
+	}
+	return first
+}
+
+func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(Record)) {
+	if !p.first.Before(d) {
+		return
+	}
+	if cfg.ActiveWeeks > 0 {
+		lo := d.AddDate(0, 0, -7*cfg.ActiveWeeks)
+		active := false
+		for _, x := range p.dates {
+			if !x.Before(lo) && x.Before(d) {
+				active = true
+				break
+			}
+		}
+		if !active {
+			return
+		}
+	}
+	lo := historyStart(p.first, d, cfg.TrainWeeks)
+	open := days.OnWeekday(days.Open(lo, d, closed), d.Weekday())
+	today := p.byDay[d]
+
+	// Layer 1 + 2.
+	occurred := days.Set{}
+	var visits, departs []float64
+	for _, x := range open {
+		if pd := p.byDay[x]; pd != nil {
+			occurred.Add(x)
+			visits = append(visits, pd.visit)
+			departs = append(departs, pd.depart)
+		}
+	}
+	r := rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)
+	pr := gmm.Person{R: r}
+	pr.Visit, _ = gmm.Fit(visits)
+	pr.Depart, _ = gmm.Fit(departs)
+
+	// Legacy: every history day on the weekday (it has no closed days),
+	// rounded to 30 minutes, divided by weeks since the first log.
+	var lv, ld []float64
+	for _, x := range p.dates {
+		if !x.Before(lo) && x.Before(d) && x.Weekday() == d.Weekday() {
+			lv = append(lv, legacy.Round30(p.byDay[x].visit))
+			ld = append(ld, legacy.Round30(p.byDay[x].depart))
+		}
+	}
+	weeks := legacy.Weeks(lo, d)
+	legV, legD := legacy.Fit(lv, weeks), legacy.Fit(ld, weeks)
+
+	var last *personDay
+	if len(open) > 0 {
+		last = p.byDay[open[len(open)-1]]
+	}
+
+	for t := cfg.FromHour * 60; t < cfg.ToHour*60; t += 10 {
+		tf := float64(t)
+		actual := today.presentAt(tf)
+		rec := func(m string, pred float64) {
+			emit(Record{Method: m, Quantity: Presence, Subject: p.id, Date: d, Minute: t, Pred: pred, Actual: actual})
+		}
+		if has(cfg.Methods, Layer12) {
+			rec(Layer12, pr.Present(tf))
+		}
+		if has(cfg.Methods, Legacy) {
+			rec(Legacy, clamp01(legV.P(legacy.Round30(tf))-legD.P(legacy.Round30(tf))))
+		}
+		if has(cfg.Methods, WeekdayMean) {
+			n := 0
+			for _, x := range open {
+				if p.byDay[x].presentAt(tf) {
+					n++
+				}
+			}
+			rec(WeekdayMean, ratio(n, len(open)))
+		}
+		if has(cfg.Methods, LastWeek) {
+			rec(LastWeek, b2f(last.presentAt(tf)))
+		}
+	}
+
+	if !has(cfg.Methods, Layer12) {
+		return
+	}
+	// "Will still arrive" at each H:00 while not arrived yet.
+	for h := cfg.FromHour; h < cfg.ToHour; h++ {
+		t := float64(h * 60)
+		if today != nil && today.visit <= t {
+			break
+		}
+		emit(Record{Method: Layer12, Quantity: NoShow, Subject: p.id, Date: d, Minute: h * 60,
+			Pred: pr.Remaining(t), Actual: today != nil})
+	}
+	// Each exit: predicted chance it is temporary vs. coming back.
+	if today != nil && pr.Depart != nil {
+		for i, iv := range today.ivs {
+			if iv.end >= 1440 {
+				continue
+			}
+			back := i+1 < len(today.ivs)
+			emit(Record{Method: Layer12, Quantity: TemporaryExit, Subject: p.id, Date: d, Minute: int(iv.end),
+				Pred: 1 - pr.Depart.CDF(iv.end), Actual: back})
+		}
+	}
+}
+
+// ---- activities and groups ----
+
+type subject struct {
+	id     string
+	events []uint
+	isGrp  bool
+	logs   map[uint][]session.Log // logs per member event
+	starts []time.Time            // start logs, for the legacy method
+	first  time.Time
+	actual map[time.Time][]session.Interval
+}
+
+func buildSubjects(logs []ActivityLog, groups []Group) []*subject {
+	byEvent := map[uint][]ActivityLog{}
+	for _, l := range logs {
+		byEvent[l.Event] = append(byEvent[l.Event], l)
+	}
+	ids := make([]uint, 0, len(byEvent))
+	for id := range byEvent {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var out []*subject
+	for _, id := range ids {
+		out = append(out, newSubject(fmt.Sprintf("e%d", id), []uint{id}, false, byEvent))
+	}
+	for _, g := range groups {
+		if s := newSubject("g:"+g.Name, g.Events, true, byEvent); s != nil {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func newSubject(id string, events []uint, isGrp bool, byEvent map[uint][]ActivityLog) *subject {
+	s := &subject{id: id, events: events, isGrp: isGrp, logs: map[uint][]session.Log{}, actual: map[time.Time][]session.Interval{}}
+	var all []session.Interval
+	for _, e := range events {
+		var ls []session.Log
+		for _, l := range byEvent[e] {
+			ls = append(ls, session.Log{Time: l.Time, Status: l.Status})
+			if l.Status == session.Start {
+				s.starts = append(s.starts, l.Time)
+			}
+		}
+		if len(ls) == 0 {
+			continue
+		}
+		s.logs[e] = ls
+		all = append(all, session.Split(session.Build(ls))...)
+		for _, l := range ls {
+			if d := days.Of(l.Time); s.first.IsZero() || d.Before(s.first) {
+				s.first = d
+			}
+		}
+	}
+	if len(s.logs) == 0 {
+		return nil
+	}
+	for _, iv := range session.Merge(all) {
+		s.actual[iv.Day] = append(s.actual[iv.Day], iv)
+	}
+	return s
+}
+
+// history builds the subject's per-day intervals from logs in [lo, d)
+// only, so imputation uses no data from d onward. Each member event is
+// sessionised on its own and the results are merged.
+func (s *subject) history(lo, d time.Time) map[time.Time][]session.Interval {
+	var all []session.Interval
+	for _, logs := range s.logs {
+		var ls []session.Log
+		for _, l := range logs {
+			if day := days.Of(l.Time); !day.Before(lo) && day.Before(d) {
+				ls = append(ls, l)
+			}
+		}
+		all = append(all, session.Split(session.Build(ls))...)
+	}
+	out := map[time.Time][]session.Interval{}
+	for _, iv := range session.Merge(all) {
+		if iv.Day.Before(d) {
+			out[iv.Day] = append(out[iv.Day], iv)
+		}
+	}
+	return out
+}
+
+func overlaps(ivs []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range ivs {
+		if iv.Start < hi && iv.End > lo {
+			return true
+		}
+	}
+	return false
+}
+
+func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func(Record)) {
+	if !s.first.Before(d) {
+		return
+	}
+	lo := historyStart(s.first, d, cfg.TrainWeeks)
+	open := days.OnWeekday(days.Open(lo, d, closed), d.Weekday())
+	hist := s.history(lo, d)
+
+	occurred := days.Set{}
+	var starts, ends []float64
+	for _, x := range open {
+		if ivs := hist[x]; len(ivs) > 0 {
+			occurred.Add(x)
+			starts = append(starts, session.Starts(ivs)...)
+			ends = append(ends, session.Ends(ivs)...)
+		}
+	}
+	r := rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)
+	fs, _ := gmm.Fit(starts)
+	fe, _ := gmm.Fit(ends)
+
+	var legM *legacy.Model
+	if !s.isGrp {
+		var xs []float64
+		for _, t := range s.starts {
+			if day := days.Of(t); !day.Before(lo) && day.Before(d) && day.Weekday() == d.Weekday() {
+				xs = append(xs, gmm.Minutes(t))
+			}
+		}
+		legM = legacy.Fit(xs, legacy.Weeks(lo, d))
+	}
+
+	for h := cfg.FromHour; h < cfg.ToHour; h++ {
+		actual := overlaps(s.actual[d], h)
+		rec := func(m string, pred float64) {
+			emit(Record{Method: m, Quantity: Activity, Subject: s.id, Date: d, Minute: h * 60, Pred: pred, Actual: actual})
+		}
+		if has(cfg.Methods, Layer12) {
+			var pred float64
+			if fs != nil && fe != nil {
+				for i := range 6 {
+					t := float64(h*60 + i*10)
+					pred += math.Max(0, fs.CDF(t)-fe.CDF(t))
+				}
+				pred = clamp01(r * pred / 6)
+			}
+			rec(Layer12, pred)
+		}
+		if has(cfg.Methods, Legacy) && legM != nil {
+			var pred float64
+			if h == 0 {
+				pred = legM.Total() - legM.P(23*60+30) + legM.P(30)
+			} else {
+				pred = legM.P(float64(h*60+30)) - legM.P(float64(h*60-30))
+			}
+			rec(Legacy, clamp01(pred))
+		}
+		if has(cfg.Methods, WeekdayMean) {
+			n := 0
+			for _, x := range open {
+				if overlaps(hist[x], h) {
+					n++
+				}
+			}
+			rec(WeekdayMean, ratio(n, len(open)))
+		}
+		if has(cfg.Methods, LastWeek) {
+			var pred float64
+			if len(open) > 0 && overlaps(hist[open[len(open)-1]], h) {
+				pred = 1
+			}
+			rec(LastWeek, pred)
+		}
+	}
+}
+
+func clamp01(x float64) float64 { return math.Min(1, math.Max(0, x)) }
+
+func ratio(n, d int) float64 {
+	if d == 0 {
+		return 0
+	}
+	return float64(n) / float64(d)
+}
+
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
