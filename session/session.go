@@ -3,8 +3,8 @@
 // day, and merges the sessions of several activities into a group.
 //
 // Pairing follows the implementation notes of the integrated plan:
-//  1. Per day, in time order, each start is paired with the first end
-//     before the next start.
+//  1. In time order (across days), each start is paired with the first
+//     end before the next start.
 //  2. A start without an end ends after the activity's median duration.
 //  3. An end without a start begins the median duration earlier.
 //  4. Pose logs are ignored: a pause stays part of the session.
@@ -63,20 +63,18 @@ type Interval struct {
 }
 
 // Build pairs logs into sessions. Logs may be in any order.
+//
+// Logs are paired in time order across days, so a session that runs past
+// midnight (start 23:00, end 01:00) is one complete session; Split then
+// cuts it at midnight.
 func Build(logs []Log) []Session {
-	byDay := map[time.Time][]Log{}
-	var order []time.Time
+	var ls []Log
 	for _, l := range logs {
-		if l.Status == Pose {
-			continue
+		if l.Status != Pose {
+			ls = append(ls, l)
 		}
-		d := dateOf(l.Time)
-		if _, ok := byDay[d]; !ok {
-			order = append(order, d)
-		}
-		byDay[d] = append(byDay[d], l)
 	}
-	sort.Slice(order, func(i, j int) bool { return order[i].Before(order[j]) })
+	sort.SliceStable(ls, func(i, j int) bool { return ls[i].Time.Before(ls[j].Time) })
 
 	type pending struct {
 		t       time.Time
@@ -84,30 +82,26 @@ func Build(logs []Log) []Session {
 	}
 	var complete []Session
 	var open []pending
-	for _, d := range order {
-		ls := byDay[d]
-		sort.SliceStable(ls, func(i, j int) bool { return ls[i].Time.Before(ls[j].Time) })
-		var cur *time.Time
-		for _, l := range ls {
-			switch l.Status {
-			case Start:
-				if cur != nil {
-					open = append(open, pending{t: *cur, isStart: true})
-				}
-				t := l.Time
-				cur = &t
-			case End:
-				if cur != nil {
-					complete = append(complete, Session{Start: *cur, End: l.Time})
-					cur = nil
-				} else {
-					open = append(open, pending{t: l.Time})
-				}
+	var cur *time.Time
+	for _, l := range ls {
+		switch l.Status {
+		case Start:
+			if cur != nil {
+				open = append(open, pending{t: *cur, isStart: true})
+			}
+			t := l.Time
+			cur = &t
+		case End:
+			if cur != nil {
+				complete = append(complete, Session{Start: *cur, End: l.Time})
+				cur = nil
+			} else {
+				open = append(open, pending{t: l.Time})
 			}
 		}
-		if cur != nil {
-			open = append(open, pending{t: *cur, isStart: true})
-		}
+	}
+	if cur != nil {
+		open = append(open, pending{t: *cur, isStart: true})
 	}
 
 	dur := MedianDuration(complete)
