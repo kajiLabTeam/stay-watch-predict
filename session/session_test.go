@@ -104,3 +104,36 @@ func TestMergeGroup(t *testing.T) {
 		t.Errorf("days = %v, want one day", got)
 	}
 }
+
+// A session that really runs past midnight is paired as one complete
+// session and split at midnight, not imputed from the median.
+func TestBuildPairsAcrossMidnight(t *testing.T) {
+	jst := time.FixedZone("JST", 9*3600)
+	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, jst) }
+	logs := []Log{
+		// Three complete 30-minute sessions make the median 30 minutes,
+		// so imputation would give a visibly different result.
+		{Time: at(1, 10, 0), Status: Start}, {Time: at(1, 10, 30), Status: End},
+		{Time: at(2, 10, 0), Status: Start}, {Time: at(2, 10, 30), Status: End},
+		{Time: at(3, 10, 0), Status: Start}, {Time: at(3, 10, 30), Status: End},
+		{Time: at(4, 23, 0), Status: Start}, {Time: at(5, 1, 0), Status: End},
+	}
+	ss := Build(logs)
+	if len(ss) != 4 {
+		t.Fatalf("got %d sessions, want 4: %+v", len(ss), ss)
+	}
+	last := ss[3]
+	if last.Imputed || !last.Start.Equal(at(4, 23, 0)) || !last.End.Equal(at(5, 1, 0)) {
+		t.Fatalf("crossing session = %+v, want 23:00-01:00 not imputed", last)
+	}
+	ivs := Split(ss[3:])
+	if len(ivs) != 2 {
+		t.Fatalf("got %d intervals, want 2: %+v", len(ivs), ivs)
+	}
+	if ivs[0].Start != 1380 || ivs[0].End != 1440 || ivs[1].Start != 0 || ivs[1].End != 60 {
+		t.Fatalf("intervals = %+v, want 1380-1440 and 0-60", ivs)
+	}
+	if ivs[0].Imputed || ivs[1].Imputed {
+		t.Fatalf("intervals marked imputed: %+v", ivs)
+	}
+}
