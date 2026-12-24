@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/kajiLabTeam/stay-watch-predict/activity"
 	"github.com/kajiLabTeam/stay-watch-predict/cmd/backtest/internal/legacy"
 	"github.com/kajiLabTeam/stay-watch-predict/days"
 	"github.com/kajiLabTeam/stay-watch-predict/gmm"
@@ -30,10 +31,22 @@ var AllMethods = []string{Legacy, Layer12, WeekdayMean, LastWeek}
 
 // Quantity names.
 const (
-	Presence      = "presence"       // person × 10 min: in the room at t
-	Activity      = "activity"       // activity/group × hour: going on in [H, H+1)
-	NoShow        = "noshow"         // person not arrived by H:00: will still arrive
-	TemporaryExit = "temporary_exit" // each exit: comes back the same day
+	Presence        = "presence"         // person × 10 min: in the room at t
+	ActivityStart   = "activity_start"   // activity/group × hour: a session starts in [H, H+1)
+	ActivityEnd     = "activity_end"     // activity/group × hour: a session ends in [H, H+1)
+	ActivityOngoing = "activity_ongoing" // activity/group × hour: goes on ≥ 20 min in a row within [H, H+1)
+	NoShow          = "noshow"           // person not arrived by H:00: will still arrive
+	TemporaryExit   = "temporary_exit"   // each exit: comes back the same day
+)
+
+// ActivityQuantities lists the activity quantities.
+var ActivityQuantities = []string{ActivityStart, ActivityEnd, ActivityOngoing}
+
+// Scopes. People are always ScopeAll; an activity is ScopeIndividual and
+// a group is scoped by its name (for example "遊び").
+const (
+	ScopeAll        = "all"
+	ScopeIndividual = "individual"
 )
 
 // Stay is one stay from the backend's logs (start_at, end_at), in JST.
@@ -82,11 +95,11 @@ type Config struct {
 
 // Record is one prediction with its outcome.
 type Record struct {
-	Method, Quantity, Subject string
-	Date                      time.Time
-	Minute                    int
-	Pred                      float64
-	Actual                    bool
+	Method, Quantity, Scope, Subject string
+	Date                             time.Time
+	Minute                           int
+	Pred                             float64
+	Actual                           bool
 }
 
 // Run evaluates every open day in [cfg.From, cfg.To] and calls emit for
@@ -96,7 +109,16 @@ func Run(ds Dataset, cfg Config, emit func(Record)) error {
 		return fmt.Errorf("eval: empty hour range %d-%d", cfg.FromHour, cfg.ToHour)
 	}
 	people := groupStays(ds.Stays)
-	subjects := buildSubjects(ds.Activities, ds.Groups)
+	// The actual sessions are built from logs up to To only, so that the
+	// median used to fill in a missing start or end, and so the result,
+	// does not change with logs added after the evaluation period.
+	var acts []ActivityLog
+	for _, l := range ds.Activities {
+		if !days.Of(l.Time).After(days.Of(cfg.To)) {
+			acts = append(acts, l)
+		}
+	}
+	subjects := buildSubjects(acts, ds.Groups)
 	for _, d := range days.Open(cfg.From, days.Of(cfg.To).AddDate(0, 0, 1), ds.Closed) {
 		for _, p := range people {
 			evalPerson(p, d, ds.Closed, cfg, emit)
@@ -250,7 +272,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 		tf := float64(t)
 		actual := today.presentAt(tf)
 		rec := func(m string, pred float64) {
-			emit(Record{Method: m, Quantity: Presence, Subject: p.id, Date: d, Minute: t, Pred: pred, Actual: actual})
+			emit(Record{Method: m, Quantity: Presence, Scope: ScopeAll, Subject: p.id, Date: d, Minute: t, Pred: pred, Actual: actual})
 		}
 		if has(cfg.Methods, Layer12) {
 			rec(Layer12, pr.Present(tf))
@@ -281,7 +303,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 		if today != nil && today.visit <= t {
 			break
 		}
-		emit(Record{Method: Layer12, Quantity: NoShow, Subject: p.id, Date: d, Minute: h * 60,
+		emit(Record{Method: Layer12, Quantity: NoShow, Scope: ScopeAll, Subject: p.id, Date: d, Minute: h * 60,
 			Pred: pr.Remaining(t), Actual: today != nil})
 	}
 	// Each exit: predicted chance it is temporary vs. coming back.
@@ -291,7 +313,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 				continue
 			}
 			back := i+1 < len(today.ivs)
-			emit(Record{Method: Layer12, Quantity: TemporaryExit, Subject: p.id, Date: d, Minute: int(iv.end),
+			emit(Record{Method: Layer12, Quantity: TemporaryExit, Scope: ScopeAll, Subject: p.id, Date: d, Minute: int(iv.end),
 				Pred: 1 - pr.Depart.CDF(iv.end), Actual: back})
 		}
 	}
@@ -301,6 +323,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 
 type subject struct {
 	id     string
+	scope  string
 	events []uint
 	isGrp  bool
 	logs   map[uint][]session.Log // logs per member event
@@ -321,18 +344,18 @@ func buildSubjects(logs []ActivityLog, groups []Group) []*subject {
 	slices.Sort(ids)
 	var out []*subject
 	for _, id := range ids {
-		out = append(out, newSubject(fmt.Sprintf("e%d", id), []uint{id}, false, byEvent))
+		out = append(out, newSubject(fmt.Sprintf("e%d", id), ScopeIndividual, []uint{id}, false, byEvent))
 	}
 	for _, g := range groups {
-		if s := newSubject("g:"+g.Name, g.Events, true, byEvent); s != nil {
+		if s := newSubject("g:"+g.Name, g.Name, g.Events, true, byEvent); s != nil {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
-func newSubject(id string, events []uint, isGrp bool, byEvent map[uint][]ActivityLog) *subject {
-	s := &subject{id: id, events: events, isGrp: isGrp, logs: map[uint][]session.Log{}, actual: map[time.Time][]session.Interval{}}
+func newSubject(id, scope string, events []uint, isGrp bool, byEvent map[uint][]ActivityLog) *subject {
+	s := &subject{id: id, scope: scope, events: events, isGrp: isGrp, logs: map[uint][]session.Log{}, actual: map[time.Time][]session.Interval{}}
 	var all []session.Interval
 	for _, e := range events {
 		var ls []session.Log
@@ -385,14 +408,46 @@ func (s *subject) history(lo, d time.Time) map[time.Time][]session.Interval {
 	return out
 }
 
-func overlaps(ivs []session.Interval, h int) bool {
+// startIn, endIn and ongoingIn are the actual outcomes in hour h of a
+// day's intervals. The 0:00 and 24:00 of a session cut at midnight are
+// not a start or an end.
+func startIn(ivs []session.Interval, h int) bool {
 	lo, hi := float64(h*60), float64(h*60+60)
 	for _, iv := range ivs {
-		if iv.Start < hi && iv.End > lo {
+		if !iv.FromPrevDay && lo <= iv.Start && iv.Start < hi {
 			return true
 		}
 	}
 	return false
+}
+
+func endIn(ivs []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range ivs {
+		if !iv.ToNextDay && lo <= iv.End && iv.End < hi {
+			return true
+		}
+	}
+	return false
+}
+
+// ongoingIn: some interval covers activity.MinOngoing minutes in a row
+// within the hour. Intervals are merged, so back-to-back sessions (and,
+// for a group, back-to-back activities) count as one stretch.
+func ongoingIn(ivs []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range ivs {
+		if math.Min(iv.End, hi)-math.Max(iv.Start, lo) >= activity.MinOngoing {
+			return true
+		}
+	}
+	return false
+}
+
+var outcome = map[string]func([]session.Interval, int) bool{
+	ActivityStart:   startIn,
+	ActivityEnd:     endIn,
+	ActivityOngoing: ongoingIn,
 }
 
 func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func(Record)) {
@@ -403,19 +458,15 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 	open := days.OnWeekday(days.Open(lo, d, closed), d.Weekday())
 	hist := s.history(lo, d)
 
-	occurred := days.Set{}
-	var starts, ends []float64
+	var past []session.Interval
 	for _, x := range open {
-		if ivs := hist[x]; len(ivs) > 0 {
-			occurred.Add(x)
-			starts = append(starts, session.Starts(ivs)...)
-			ends = append(ends, session.Ends(ivs)...)
-		}
+		past = append(past, hist[x]...)
 	}
-	r := rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)
-	fs, _ := gmm.Fit(starts)
-	fe, _ := gmm.Fit(ends)
+	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: cfg.Prior})
+	layer := map[string][]float64{ActivityStart: fc.Start, ActivityEnd: fc.End, ActivityOngoing: fc.Ongoing}
 
+	// Legacy predicts starts only, and not for groups. Its window is put
+	// on [H, H+1) like the others (the current system centres it on H:00).
 	var legM *legacy.Model
 	if !s.isGrp {
 		var xs []float64
@@ -427,46 +478,31 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 		legM = legacy.Fit(xs, legacy.Weeks(lo, d))
 	}
 
-	for h := cfg.FromHour; h < cfg.ToHour; h++ {
-		actual := overlaps(s.actual[d], h)
-		rec := func(m string, pred float64) {
-			emit(Record{Method: m, Quantity: Activity, Subject: s.id, Date: d, Minute: h * 60, Pred: pred, Actual: actual})
-		}
-		if has(cfg.Methods, Layer12) {
-			var pred float64
-			if fs != nil && fe != nil {
-				for i := range 6 {
-					t := float64(h*60 + i*10)
-					pred += math.Max(0, fs.CDF(t)-fe.CDF(t))
+	for _, q := range ActivityQuantities {
+		happened := outcome[q]
+		for h := cfg.FromHour; h < cfg.ToHour; h++ {
+			actual := happened(s.actual[d], h)
+			rec := func(m string, pred float64) {
+				emit(Record{Method: m, Quantity: q, Scope: s.scope, Subject: s.id, Date: d, Minute: h * 60, Pred: pred, Actual: actual})
+			}
+			if has(cfg.Methods, Layer12) {
+				rec(Layer12, layer[q][h])
+			}
+			if has(cfg.Methods, Legacy) && legM != nil && q == ActivityStart {
+				rec(Legacy, clamp01(legM.P(float64(h*60+60))-legM.P(float64(h*60))))
+			}
+			if has(cfg.Methods, WeekdayMean) {
+				n := 0
+				for _, x := range open {
+					if happened(hist[x], h) {
+						n++
+					}
 				}
-				pred = clamp01(r * pred / 6)
+				rec(WeekdayMean, ratio(n, len(open)))
 			}
-			rec(Layer12, pred)
-		}
-		if has(cfg.Methods, Legacy) && legM != nil {
-			var pred float64
-			if h == 0 {
-				pred = legM.Total() - legM.P(23*60+30) + legM.P(30)
-			} else {
-				pred = legM.P(float64(h*60+30)) - legM.P(float64(h*60-30))
+			if has(cfg.Methods, LastWeek) {
+				rec(LastWeek, b2f(len(open) > 0 && happened(hist[open[len(open)-1]], h)))
 			}
-			rec(Legacy, clamp01(pred))
-		}
-		if has(cfg.Methods, WeekdayMean) {
-			n := 0
-			for _, x := range open {
-				if overlaps(hist[x], h) {
-					n++
-				}
-			}
-			rec(WeekdayMean, ratio(n, len(open)))
-		}
-		if has(cfg.Methods, LastWeek) {
-			var pred float64
-			if len(open) > 0 && overlaps(hist[open[len(open)-1]], h) {
-				pred = 1
-			}
-			rec(LastWeek, pred)
 		}
 	}
 }

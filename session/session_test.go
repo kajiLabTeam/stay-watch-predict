@@ -137,3 +137,47 @@ func TestBuildPairsAcrossMidnight(t *testing.T) {
 		t.Fatalf("intervals marked imputed: %+v", ivs)
 	}
 }
+
+func TestSplitMarksMidnight(t *testing.T) {
+	loc := time.FixedZone("JST", 9*60*60)
+	ivs := Split([]Session{{
+		Start: time.Date(2026, 10, 5, 23, 0, 0, 0, loc),
+		End:   time.Date(2026, 10, 6, 1, 0, 0, 0, loc),
+	}})
+	if len(ivs) != 2 {
+		t.Fatalf("got %+v", ivs)
+	}
+	if ivs[0].FromPrevDay || !ivs[0].ToNextDay {
+		t.Errorf("23:00–24:00 piece: %+v", ivs[0])
+	}
+	if !ivs[1].FromPrevDay || ivs[1].ToNextDay {
+		t.Errorf("0:00–1:00 piece: %+v", ivs[1])
+	}
+	// A session ending exactly at midnight is not cut.
+	end := Split([]Session{{
+		Start: time.Date(2026, 10, 5, 23, 0, 0, 0, loc),
+		End:   time.Date(2026, 10, 6, 0, 0, 0, 0, loc),
+	}})
+	if len(end) != 1 || end[0].End != 1440 || end[0].ToNextDay {
+		t.Errorf("ends at 24:00: %+v", end)
+	}
+}
+
+func TestMergeKeepsMidnightFlags(t *testing.T) {
+	d := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	got := Merge([]Interval{
+		{Day: d, Start: 0, End: 60, FromPrevDay: true},
+		{Day: d, Start: 30, End: 90},
+		{Day: d, Start: 1380, End: 1440, ToNextDay: true},
+		{Day: d, Start: 1400, End: 1420},
+	})
+	if len(got) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	if !got[0].FromPrevDay || got[0].ToNextDay || got[0].End != 90 {
+		t.Errorf("morning: %+v", got[0])
+	}
+	if got[1].FromPrevDay || !got[1].ToNextDay {
+		t.Errorf("night: %+v", got[1])
+	}
+}

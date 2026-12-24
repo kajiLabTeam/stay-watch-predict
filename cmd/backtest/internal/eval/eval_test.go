@@ -73,9 +73,18 @@ func TestRunProducesAllQuantities(t *testing.T) {
 		t.Fatalf("predictions out of [0,1]: %+v", bad[0])
 	}
 	for _, m := range AllMethods {
-		if count[[2]string{m, Presence}] == 0 || count[[2]string{m, Activity}] == 0 {
-			t.Errorf("%s: missing presence or activity records: %v", m, count)
+		if count[[2]string{m, Presence}] == 0 || count[[2]string{m, ActivityStart}] == 0 {
+			t.Errorf("%s: missing presence or activity_start records: %v", m, count)
 		}
+		if m == Legacy {
+			continue
+		}
+		if count[[2]string{m, ActivityEnd}] == 0 || count[[2]string{m, ActivityOngoing}] == 0 {
+			t.Errorf("%s: missing activity_end or activity_ongoing records: %v", m, count)
+		}
+	}
+	if count[[2]string{Legacy, ActivityEnd}] != 0 || count[[2]string{Legacy, ActivityOngoing}] != 0 {
+		t.Errorf("legacy has no end or ongoing: %v", count)
 	}
 	if count[[2]string{Layer12, NoShow}] == 0 || count[[2]string{Layer12, TemporaryExit}] == 0 {
 		t.Errorf("missing noshow or temporary_exit: %v", count)
@@ -129,5 +138,95 @@ func TestTemporaryExitActual(t *testing.T) {
 	}
 	if recs[0].Pred < 0.9 || recs[1].Pred > 0.6 {
 		t.Errorf("predicted temporary: 12:00 %v, 18:00 %v", recs[0].Pred, recs[1].Pred)
+	}
+}
+
+func TestActivityQuantitiesAndScopes(t *testing.T) {
+	ds := synthetic()
+	// Event 8 runs Mondays 14:10–14:25: it starts and ends in 14 時台
+	// but never goes on for 20 minutes.
+	start := days.Date(2026, 9, 7)
+	for w := 0; w < 12; w++ {
+		d := start.AddDate(0, 0, 7*w)
+		ds.Activities = append(ds.Activities,
+			ActivityLog{Event: 8, Time: at(d, 14, 10), Status: session.Start},
+			ActivityLog{Event: 8, Time: at(d, 14, 25), Status: session.End},
+		)
+	}
+	ds.Groups = append(ds.Groups, Group{Name: "ボドゲ", Events: []uint{8}})
+	cfg := config()
+	cfg.Methods = []string{Layer12}
+
+	type key struct{ q, subject string }
+	actual := map[key]bool{}
+	pred := map[key]float64{}
+	scopes := map[string]string{}
+	day := days.Date(2026, 11, 23)
+	_ = Run(ds, cfg, func(r Record) {
+		if r.Quantity == Presence || r.Quantity == NoShow || r.Quantity == TemporaryExit {
+			if r.Scope != ScopeAll {
+				t.Errorf("person record scope %q", r.Scope)
+			}
+			return
+		}
+		scopes[r.Subject] = r.Scope
+		if r.Date.Equal(day) && r.Minute == 14*60 {
+			actual[key{r.Quantity, r.Subject}] = r.Actual
+			pred[key{r.Quantity, r.Subject}] = r.Pred
+		}
+	})
+	if scopes["e7"] != ScopeIndividual || scopes["g:遊び"] != "遊び" || scopes["g:ボドゲ"] != "ボドゲ" {
+		t.Errorf("scopes: %v", scopes)
+	}
+	for _, c := range []struct {
+		q, subject string
+		want       bool
+	}{
+		{ActivityStart, "e7", true}, {ActivityEnd, "e7", false}, {ActivityOngoing, "e7", true},
+		{ActivityStart, "e8", true}, {ActivityEnd, "e8", true}, {ActivityOngoing, "e8", false},
+	} {
+		if got := actual[key{c.q, c.subject}]; got != c.want {
+			t.Errorf("%s %s at 14h: actual %v, want %v", c.subject, c.q, got, c.want)
+		}
+	}
+	if p := pred[key{ActivityOngoing, "e8"}]; p > 0.05 {
+		t.Errorf("e8 never goes on 20 minutes; predicted %v", p)
+	}
+	if p := pred[key{ActivityOngoing, "e7"}]; p < 0.6 {
+		t.Errorf("e7 goes on all of 14 時台; predicted %v", p)
+	}
+}
+
+func TestActualIgnoresLogsAfterPeriod(t *testing.T) {
+	// A start on the last day without an end is filled in with the
+	// median duration; logs after To must not change it.
+	ds := synthetic()
+	last := days.Date(2026, 11, 30)
+	ds.Activities = append(ds.Activities, ActivityLog{Event: 9, Time: at(last.AddDate(0, 0, -7), 10, 0), Status: session.Start},
+		ActivityLog{Event: 9, Time: at(last, 10, 0), Status: session.Start})
+	collect := func(ds Dataset) []Record {
+		var out []Record
+		_ = Run(ds, config(), func(r Record) {
+			if r.Subject == "e9" {
+				out = append(out, r)
+			}
+		})
+		return out
+	}
+	before := collect(ds)
+	later := last.AddDate(0, 0, 3)
+	for i := 0; i < 5; i++ {
+		ds.Activities = append(ds.Activities,
+			ActivityLog{Event: 9, Time: at(later, 10+2*i, 0), Status: session.Start},
+			ActivityLog{Event: 9, Time: at(later, 10+2*i, 5), Status: session.End})
+	}
+	after := collect(ds)
+	if len(before) == 0 || len(before) != len(after) {
+		t.Fatalf("records: %d vs %d", len(before), len(after))
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("changed by later logs: %+v vs %+v", before[i], after[i])
+		}
 	}
 }

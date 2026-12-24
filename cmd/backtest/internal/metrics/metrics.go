@@ -17,7 +17,7 @@ const Eps = 1e-3
 
 // Key groups records: one method on one quantity.
 type Key struct {
-	Method, Quantity string
+	Method, Quantity, Scope string
 }
 
 type acc struct {
@@ -59,8 +59,8 @@ func (s *Summary) Add(k Key, pred float64, actual bool) {
 
 // Row is one line of summary.csv.
 type Row struct {
-	Method, Quantity, Metric, Bin string
-	Value                         float64
+	Method, Quantity, Scope, Metric, Bin string
+	Value                                float64
 }
 
 // Rows returns the summary in long form, sorted by method and quantity:
@@ -75,6 +75,9 @@ func (s *Summary) Rows() []Row {
 		if keys[i].Quantity != keys[j].Quantity {
 			return keys[i].Quantity < keys[j].Quantity
 		}
+		if keys[i].Scope != keys[j].Scope {
+			return keys[i].Scope < keys[j].Scope
+		}
 		return keys[i].Method < keys[j].Method
 	})
 	var out []Row
@@ -82,9 +85,9 @@ func (s *Summary) Rows() []Row {
 		a := s.m[k]
 		n := float64(a.n)
 		out = append(out,
-			Row{k.Method, k.Quantity, "n", "", n},
-			Row{k.Method, k.Quantity, "brier", "", a.brier / n},
-			Row{k.Method, k.Quantity, "logloss", "", a.logloss / n},
+			Row{k.Method, k.Quantity, k.Scope, "n", "", n},
+			Row{k.Method, k.Quantity, k.Scope, "brier", "", a.brier / n},
+			Row{k.Method, k.Quantity, k.Scope, "logloss", "", a.logloss / n},
 		)
 		for b := range Bins {
 			if a.binN[b] == 0 {
@@ -93,9 +96,9 @@ func (s *Summary) Rows() []Row {
 			bin := fmt.Sprintf("%.1f-%.1f", float64(b)/Bins, float64(b+1)/Bins)
 			bn := float64(a.binN[b])
 			out = append(out,
-				Row{k.Method, k.Quantity, "calibration_n", bin, bn},
-				Row{k.Method, k.Quantity, "calibration_mean_pred", bin, a.binPred[b] / bn},
-				Row{k.Method, k.Quantity, "calibration_observed", bin, a.binObsd[b] / bn},
+				Row{k.Method, k.Quantity, k.Scope, "calibration_n", bin, bn},
+				Row{k.Method, k.Quantity, k.Scope, "calibration_mean_pred", bin, a.binPred[b] / bn},
+				Row{k.Method, k.Quantity, k.Scope, "calibration_observed", bin, a.binObsd[b] / bn},
 			)
 		}
 	}
