@@ -4,13 +4,17 @@
 // only data before d, and compares with what actually happened:
 //
 //   - presence: each person, every 10 minutes, in the room or not
-//   - activity: each activity and group, every hour, going on or not
+//   - activity_start / activity_end: each activity and group, every hour,
+//     a session starts (ends) in the hour or not
+//   - activity_ongoing: each activity and group, every hour, going on for
+//     20 minutes in a row within the hour or not
 //   - noshow: each person not arrived by H:00, arrives later or not
 //   - temporary_exit: each exit, comes back the same day or not
 //
 // It writes predictions.csv (one row per prediction, people anonymised)
-// and summary.csv (Brier score, log loss and calibration per method and
-// quantity) to -out.
+// and summary.csv (Brier score, log loss and calibration per method,
+// quantity and scope) to -out. The scope of an activity is "individual"
+// and that of a group is its name; people are "all".
 //
 // It reads personal data. Run it by hand on the lab machine against a copy
 // of the databases; do not run it in CI.
@@ -132,16 +136,16 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	}
 	defer pf.Close()
 	pw := csv.NewWriter(pf)
-	if err := pw.Write([]string{"method", "quantity", "subject", "date", "time", "predicted", "actual"}); err != nil {
+	if err := pw.Write([]string{"method", "quantity", "scope", "subject", "date", "time", "predicted", "actual"}); err != nil {
 		return err
 	}
 	sum := metrics.New()
 	var writeErr error
 	err = eval.Run(ds, cfg, func(r eval.Record) {
-		sum.Add(metrics.Key{Method: r.Method, Quantity: r.Quantity}, r.Pred, r.Actual)
+		sum.Add(metrics.Key{Method: r.Method, Quantity: r.Quantity, Scope: r.Scope}, r.Pred, r.Actual)
 		if writeErr == nil {
 			writeErr = pw.Write([]string{
-				r.Method, r.Quantity, r.Subject, r.Date.Format(time.DateOnly),
+				r.Method, r.Quantity, r.Scope, r.Subject, r.Date.Format(time.DateOnly),
 				fmt.Sprintf("%02d:%02d", r.Minute/60, r.Minute%60),
 				strconv.FormatFloat(r.Pred, 'f', 6, 64), boolStr(r.Actual),
 			})
@@ -164,11 +168,11 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	}
 	defer sf.Close()
 	sw := csv.NewWriter(sf)
-	if err := sw.Write([]string{"method", "quantity", "metric", "bin", "value"}); err != nil {
+	if err := sw.Write([]string{"method", "quantity", "scope", "metric", "bin", "value"}); err != nil {
 		return err
 	}
 	for _, row := range sum.Rows() {
-		if err := sw.Write([]string{row.Method, row.Quantity, row.Metric, row.Bin, strconv.FormatFloat(row.Value, 'f', 6, 64)}); err != nil {
+		if err := sw.Write([]string{row.Method, row.Quantity, row.Scope, row.Metric, row.Bin, strconv.FormatFloat(row.Value, 'f', 6, 64)}); err != nil {
 			return err
 		}
 	}

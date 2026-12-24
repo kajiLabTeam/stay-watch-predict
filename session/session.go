@@ -60,6 +60,12 @@ type Interval struct {
 	Day        time.Time
 	Start, End float64
 	Imputed    bool
+	// FromPrevDay is true when Start is 0:00 only because the session
+	// began the day before; Start is then not a real start.
+	FromPrevDay bool
+	// ToNextDay is true when End is 24:00 only because the session goes
+	// on into the next day; End is then not a real end.
+	ToNextDay bool
 }
 
 // Build pairs logs into sessions. Logs may be in any order.
@@ -140,15 +146,17 @@ func Split(ss []Session) []Interval {
 	var out []Interval
 	for _, s := range ss {
 		start, end := s.Start, s.End
+		cont := false
 		for {
 			day := dateOf(start)
 			next := time.Date(start.Year(), start.Month(), start.Day()+1, 0, 0, 0, 0, start.Location())
 			if !end.After(next) {
-				out = append(out, Interval{Day: day, Start: minutes(start), End: minutesEnd(end, next), Imputed: s.Imputed})
+				out = append(out, Interval{Day: day, Start: minutes(start), End: minutesEnd(end, next), Imputed: s.Imputed, FromPrevDay: cont})
 				break
 			}
-			out = append(out, Interval{Day: day, Start: minutes(start), End: 1440, Imputed: s.Imputed})
+			out = append(out, Interval{Day: day, Start: minutes(start), End: 1440, Imputed: s.Imputed, FromPrevDay: cont, ToNextDay: true})
 			start = next
+			cont = true
 		}
 	}
 	return out
@@ -168,8 +176,16 @@ func Merge(ivs []Interval) []Interval {
 	var out []Interval
 	for _, iv := range sorted {
 		if n := len(out); n > 0 && out[n-1].Day.Equal(iv.Day) && iv.Start <= out[n-1].End {
-			if iv.End > out[n-1].End {
-				out[n-1].End = iv.End
+			last := &out[n-1]
+			if iv.Start == last.Start {
+				last.FromPrevDay = last.FromPrevDay || iv.FromPrevDay
+			}
+			switch {
+			case iv.End > last.End:
+				last.End = iv.End
+				last.ToNextDay = iv.ToNextDay
+			case iv.End == last.End:
+				last.ToNextDay = last.ToNextDay || iv.ToNextDay
 			}
 			out[n-1].Imputed = out[n-1].Imputed || iv.Imputed
 			continue
@@ -195,7 +211,8 @@ func Days(ivs []Interval) []time.Time {
 }
 
 // Starts and Ends return the start and end minutes of all intervals, for
-// fitting the time-of-day distributions.
+// fitting the time-of-day distributions. They include the 0:00 and 24:00
+// of sessions cut at midnight; see FromPrevDay and ToNextDay.
 func Starts(ivs []Interval) []float64 {
 	out := make([]float64, len(ivs))
 	for i, iv := range ivs {

@@ -16,7 +16,7 @@ func value(rows []Row, metric, bin string) float64 {
 
 func TestBrierLoglossCalibration(t *testing.T) {
 	s := New()
-	k := Key{"m", "q"}
+	k := Key{"m", "q", "all"}
 	s.Add(k, 0.8, true)
 	s.Add(k, 0.8, false)
 	s.Add(k, 0.0, false)
@@ -38,7 +38,7 @@ func TestBrierLoglossCalibration(t *testing.T) {
 
 func TestOneGoesToLastBin(t *testing.T) {
 	s := New()
-	s.Add(Key{"m", "q"}, 1, true)
+	s.Add(Key{"m", "q", "all"}, 1, true)
 	if got := value(s.Rows(), "calibration_n", "0.9-1.0"); got != 1 {
 		t.Errorf("p=1 should be in the last bin, got %v", got)
 	}
