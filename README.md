@@ -61,3 +61,9 @@ go run . \
 主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-half-life`、`-window-weeks`、`-alpha` / `-beta`、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
 
 個人のデータを扱うので、研究室のマシンで DB のコピーに対して手動で実行する。CI では合成データの単体テストだけを動かす。
+
+手法どうしの差が偶然でないかは、`brier_ci.py` で確かめる。量 × 範囲ごとに「layer12 − 比較手法」の Brier スコアの差と、日を単位に復元抽出（2000 回）した 95% 区間を出す。最後に、誰も在室しなかった評価日（閉室日の候補）を出す。標準ライブラリだけで動く。
+
+```sh
+python3 brier_ci.py out/predictions.csv
+```
