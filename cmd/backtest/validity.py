@@ -49,6 +49,8 @@ def parse_args():
     p.add_argument("--from", dest="date_from")
     p.add_argument("--to", dest="date_to")
     p.add_argument("--method", default="layer12")
+    p.add_argument("--min-history-weeks", type=int, default=0,
+                   help="学習データがこの週数以上の予測だけを見る（データの少ない対象を除いた結果を見るため）")
     p.add_argument("--iterations", type=int, default=1000)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
@@ -300,12 +302,15 @@ def main():
     args = parse_args()
     rng = random.Random(args.seed)
     rows = load_predictions(os.path.join(args.dir, "predictions.csv"), args.method, args.date_from, args.date_to)
+    if args.min_history_weeks > 0:
+        rows = [r for r in rows if r[7] >= args.min_history_weeks]
     if not rows:
         print("指定の期間・手法の予測がない")
         return
     dates = sorted({r[3] for r in rows})
+    cond_note = f"、学習データ {args.min_history_weeks} 週以上だけ" if args.min_history_weeks > 0 else ""
     print(f"# 予測の妥当性（{args.method}、評価日 {dates[0]} 〜 {dates[-1]}、{len(dates)} 日、"
-          f"{len({week_of(d) for d in dates})} 週）")
+          f"{len({week_of(d) for d in dates})} 週{cond_note}）")
     base_rates = past_base_rates(rows)
     terciles = rate_terciles(rows)
 
