@@ -373,7 +373,8 @@ func loadInterest(db *sql.DB) (map[uint][]int64, map[uint]int, error) {
 	rows, err := db.Query(`
 		SELECT eu.event_id, u.stay_watch_id
 		FROM event_users eu JOIN users u ON u.id = eu.user_id
-		WHERE eu.deleted_at IS NULL AND u.deleted_at IS NULL AND u.stay_watch_id > 0`)
+		WHERE eu.deleted_at IS NULL AND u.deleted_at IS NULL
+		  AND eu.event_id IS NOT NULL AND u.stay_watch_id IS NOT NULL AND u.stay_watch_id > 0`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -390,7 +391,7 @@ func loadInterest(db *sql.DB) (map[uint][]int64, map[uint]int, error) {
 		return nil, nil, err
 	}
 	minNumber := map[uint]int{}
-	mrows, err := db.Query(`SELECT id, min_number FROM events WHERE deleted_at IS NULL`)
+	mrows, err := db.Query(`SELECT id, COALESCE(min_number, 2) FROM events WHERE deleted_at IS NULL`)
 	if err != nil {
 		return nil, nil, err
 	}
