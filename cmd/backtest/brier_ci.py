@@ -113,7 +113,8 @@ def main():
             print(f"{q:17} {s:11} {m:13} {n:8d}  {brier(by_day, by_day):.5f}")
 
     # 2. layer12 − 比較手法 の差と 95% 区間
-    print(f"\nlayer12 − 比較手法（95% 区間は{unit}単位のブロック・ブートストラップ、{args.iterations} 回）")
+    how = "週単位のブロック・ブートストラップ" if args.block == "week" else "日単位の復元抽出"
+    print(f"\nlayer12 − 比較手法（95% 区間は{how}、{args.iterations} 回）")
     print(f"{'quantity':17} {'scope':11} {'比較手法':13} layer12   比較手法  差(layer12−比較)  95%区間              判定")
     for (q, s), methods in sorted(acc.items()):
         if "layer12" not in methods:
