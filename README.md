@@ -35,7 +35,7 @@ cd cmd/backtest
 go run . \
   -backend-dsn 'user:pass@tcp(host:3306)/app' \
   -slackbot-dsn 'user:pass@tcp(host:3306)/slackbot' \
-  -from 2026-04-01 -to 2026-12-20 -out out
+  -from 2026-06-01 -to 2026-12-20 -out out
 ```
 
 | 出力 | 内容 |
@@ -62,8 +62,49 @@ go run . \
 
 個人のデータを扱うので、研究室のマシンで DB のコピーに対して手動で実行する。CI では合成データの単体テストだけを動かす。
 
-手法どうしの差が偶然でないかは、`brier_ci.py` で確かめる。量 × 範囲ごとに「layer12 − 比較手法」の Brier スコアの差と、日を単位に復元抽出（2000 回）した 95% 区間を出す。最後に、誰も在室しなかった評価日（閉室日の候補）を出す。標準ライブラリだけで動く。
+手法どうしの差が偶然でないかは、`brier_ci.py` で確かめる。標準ライブラリだけで動く。
 
 ```sh
-python3 brier_ci.py out/predictions.csv
+python3 brier_ci.py out/predictions.csv                                   # 全評価日
+python3 brier_ci.py out/predictions.csv --from 2026-10-01 --to 2026-12-20 # 期間を絞る
+python3 brier_ci.py out/predictions.csv --by-month                        # 月ごとの差も出す
 ```
+
+出すもの：
+
+- 手法 × 量 × 範囲ごとの Brier スコア
+- 「layer12 − 比較手法」の差と、その 95% 区間。評価日を週（月曜始まり）ごとにまとめて復元抽出（ブロック・ブートストラップ、2000 回）して出す。隣り合う日は学習データがほとんど同じで、外れ方も似るため、日ごとに抽出すると区間が狭く出すぎる（`--block day` で日ごとの抽出に戻せる）。週が 8 個より少ないときは注意を出す。
+- `--by-month` を付けると、月ごとの差（区間なし）。時期によって勝ち負けが入れ替わらないかを見る。
+- 誰も在室しなかった評価日（閉室日の候補）
+
+### 検証の進め方
+
+検証は、評価日ごとにその日より前のデータだけで学習し直して、その日を予測する（起点を 1 日ずつ進める walk-forward validation）。学習期間は、データの最初の日から評価日の前日まで伸びていく（expanding window）。さらに、新しい週ほど重くする（半減期 8 週）。backend と slackbot も、予測のたびに今日より前の全データを同じ重みで使うので、検証はアプリの動きをそのまま過去の各日で再現したものになる。`-train-weeks K` を付けると、直近 K 週だけを使う（rolling window）。
+
+設定（`-alpha` / `-beta`、`-half-life`、`-weighting`、`-train-weeks` など）を選ぶ期間と、手法を比べる期間は分ける。同じ期間の結果で設定を選ぶと、その期間に合わせた設定になり、結果が実際より良く見えるため。
+
+| 期間 | 使い方 |
+| --- | --- |
+| 選択期間（例：6〜9 月） | 設定の候補ごとに検証を回し、`layer12` の Brier スコアが小さい設定を選ぶ |
+| 評価期間（例：10〜12 月） | 選んだ設定で 1 回だけ回し、`brier_ci.py` で手法を比べる。ここで設定を選び直さない |
+
+評価期間の始まりは、データの最初の日から 8 週以上あとにする（各曜日に 8 回分の学習データがあるように）。学習データの少ない時期を評価に入れると、どの手法も当たらず差が見えにくくなるため。評価期間を短くしすぎない（2 週間では各曜日が 2 回しかなく、活動はほとんど起きないので、差を区別できない）。
+
+```sh
+cd cmd/backtest
+B='user:pass@tcp(host:3306)/app'; S='user:pass@tcp(host:3306)/slackbot'
+
+# 1. 選択期間で設定の候補を比べる（下の候補は例）
+for opt in "-alpha 1 -beta 1" "-alpha 0.5 -beta 0.5" "-alpha 0.5 -beta 2" \
+           "-weighting window -window-weeks 15" "-weighting uniform"; do
+  o="tune/$(echo $opt | tr -d ' -')"
+  go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-06-01 -to 2026-09-30 \
+    -methods layer12 $opt -out "$o" && echo "== $opt" && grep -E '^layer12,(presence|activity_ongoing),' "$o/summary.csv" | grep ',brier,'
+done
+
+# 2. 選んだ設定で、評価期間を 1 回だけ回す
+go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-10-01 -to 2026-12-20 <選んだ設定> -out eval
+python3 brier_ci.py eval/predictions.csv --by-month
+```
+
+評価期間の各日も、学習にはその日より前の全データ（選択期間を含む）を使う。分けるのは評価する日だけ。
