@@ -37,6 +37,7 @@ NOSHOW_THRESHOLDS = [0.05, 0.1, 0.2]
 NOTIFY_THRESHOLDS = [0.3, 0.4, 0.5, 0.6, 0.7]
 FLOORS = [0.0, 0.01, 0.02, 0.05, 0.1, 0.2]
 TOP_N = 3
+BOARD_HOURS = (11, 20)  # ダッシュボードに出る時間帯（11〜19 時）
 # 実験 1〜3 で見る量（成立スコアも確率として見る）
 PROB_QUANTITIES = ["presence", "activity_start", "activity_end", "activity_ongoing",
                    "noshow", "temporary_exit", "success_start", "success_ongoing"]
@@ -420,26 +421,48 @@ def main():
     for q, title in (("success_start", "board（その時間帯に始まりそうな活動）"),
                      ("success_ongoing", "schedule（その時間帯に行われていそうな活動）")):
         section(f"実験 4：{title}の下限（個別の活動は上位 {TOP_N} 件）")
-        ind = defaultdict(list)  # (date, hour) → [(p, y)]
+        ind = defaultdict(list)  # (date, hour) → [(p, y, subject)]
         grp = []  # (scope, p, y)
+        grp_days = []  # (date, hour, scope, p, y)
         for qq, s, subj, d, h, p, y, _, _ in rows:
             if qq != q:
                 continue
             if s == "individual":
-                ind[(d, h)].append((p, y))
+                ind[(d, h)].append((p, y, subj))
             else:
                 grp.append((s, p, y))
+                grp_days.append((d, h, s, p, y))
         if not ind and not grp:
             print("データなし（活動の関心者のデータが読めていない）")
             continue
         print("| 下限 | 1 時間あたりの表示数（個別） | 適合率（個別） | 表示した時間帯の割合（遊び） | 適合率（遊び） | 適合率（Switch） | 適合率（ボドゲ） |")
         print("| --- | --- | --- | --- | --- | --- | --- |")
+        daily_rows = []
+        lo_h, hi_h = (BOARD_HOURS if q == "success_start" else (0, 24))
+        ndays = len({d for (d, _h) in ind} | {d for d, *_ in grp_days})
         for fl in FLOORS:
+            day_ind = defaultdict(int)
+            day_act = defaultdict(set)
+            for (d, h), items in ind.items():
+                if lo_h <= h < hi_h:
+                    top = sorted([x for x in items if x[0] >= fl and x[0] > 0], key=lambda x: -x[0])[:TOP_N]
+                    day_ind[d] += len(top)
+                    for x in top:
+                        day_act[d].add(x[2])
+            gcount = defaultdict(int)
+            for d, h, g, p, y in grp_days:
+                if lo_h <= h < hi_h and p >= fl and p > 0:
+                    gcount[g] += 1
+            n = max(1, ndays)
+            daily_rows.append((fl, sum(day_ind.values()) / n, sum(len(v) for v in day_act.values()) / n,
+                               sum(1 for d in {d for d in day_ind} if day_ind[d] > 0) / n,
+                               gcount["遊び"] / n, gcount["Switch"] / n, gcount["ボドゲ"] / n))
+
             shown = hit = 0
             for items in ind.values():
                 top = sorted([x for x in items if x[0] >= fl and x[0] > 0], key=lambda x: -x[0])[:TOP_N]
                 shown += len(top)
-                hit += sum(y for _, y in top)
+                hit += sum(x[1] for x in top)
             cells = []
             for g in ("遊び", "Switch", "ボドゲ"):
                 gs = [(p, y) for s, p, y in grp if s == g]
@@ -447,6 +470,12 @@ def main():
                 cells.append((len(sel) / len(gs) if gs else float("nan"), sum(sel) / len(sel) if sel else float("nan")))
             print(f"| {fl} | {shown / max(1, len(ind)):.2f} | {fmt(hit / shown if shown else float('nan'), 3)} | "
                   f"{fmt(cells[0][0], 3)} | {fmt(cells[0][1], 3)} | {fmt(cells[1][1], 3)} | {fmt(cells[2][1], 3)} |")
+        span = f"{lo_h}〜{hi_h - 1} 時" if q == "success_start" else "評価した時間帯すべて"
+        print(f"\n1 日あたり（{span}、{ndays} 日の平均）\n")
+        print("| 下限 | 個別の活動の表示（延べ、時間帯 × 活動） | 表示された個別の活動の種類 | 個別の活動が 1 つでも出た日の割合 | 遊びが出た時間帯 | Switch が出た時間帯 | ボドゲが出た時間帯 |")
+        print("| --- | --- | --- | --- | --- | --- | --- |")
+        for fl, a1, a2, a3, g1, g2, g3 in daily_rows:
+            print(f"| {fl} | {a1:.2f} | {a2:.2f} | {a3:.2f} | {g1:.2f} | {g2:.2f} | {g3:.2f} |")
 
     section("実験 5：代表時刻（実際の最初の入室・最後の退室との差の絶対値、分）")
     tpath = os.path.join(args.dir, "times.csv")
