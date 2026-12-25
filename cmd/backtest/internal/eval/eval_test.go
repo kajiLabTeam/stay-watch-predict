@@ -230,3 +230,81 @@ func TestActualIgnoresLogsAfterPeriod(t *testing.T) {
 		}
 	}
 }
+
+func TestSuccessScoreAndTimes(t *testing.T) {
+	ds := synthetic()
+	// Users 1 and 2 like event 7 (14:00–15:00 every Monday); 2 players needed.
+	ds.Interest = map[uint][]int64{7: {1, 2}}
+	ds.MinNumber = map[uint]int{7: 2}
+	cfg := config()
+	cfg.Methods = []string{Layer12}
+	var times []TimeRecord
+	cfg.Times = func(r TimeRecord) { times = append(times, r) }
+
+	day := days.Date(2026, 11, 23) // Monday with data for both users
+	got := map[string]Record{}
+	_ = Run(ds, cfg, func(r Record) {
+		if r.Date.Equal(day) && r.Minute == 14*60 && r.Subject == "e7" {
+			got[r.Quantity] = r
+		}
+		if r.Quantity == Presence && r.HistoryWeeks <= 0 {
+			t.Fatalf("presence without history weeks: %+v", r)
+		}
+	})
+	st, on := got[SuccessStart], got[SuccessOngoing]
+	if !st.Actual || !on.Actual {
+		t.Errorf("event 7 started and went on at 14 時: %+v %+v", st, on)
+	}
+	// User 2 comes every other week, so two players are far from certain:
+	// the score is below the ongoing probability itself.
+	if on.Pred <= 0 || on.Pred >= got[ActivityOngoing].Pred {
+		t.Errorf("success ongoing %v vs activity ongoing %v", on.Pred, got[ActivityOngoing].Pred)
+	}
+	if st.Rate <= 0 || st.HistoryWeeks < 8 {
+		t.Errorf("rate %v, history weeks %d", st.Rate, st.HistoryWeeks)
+	}
+
+	var visit *TimeRecord
+	for i, r := range times {
+		if r.Subject == "u001" && r.Date.Equal(day) && r.Kind == "visit" {
+			visit = &times[i]
+		}
+	}
+	if visit == nil || visit.Actual != 600 || visit.Pred < 590 || visit.Pred > 610 {
+		t.Errorf("representative visit of u001 on %v: %+v", day, visit)
+	}
+}
+
+func TestNoSuccessWithoutInterest(t *testing.T) {
+	cfg := config()
+	cfg.Methods = []string{Layer12}
+	_ = Run(synthetic(), cfg, func(r Record) {
+		if r.Quantity == SuccessStart || r.Quantity == SuccessOngoing {
+			t.Fatalf("no interest data, but got %+v", r)
+		}
+	})
+}
+
+func TestGroupPrior(t *testing.T) {
+	collect := func(cfg Config) map[string]float64 {
+		out := map[string]float64{}
+		_ = Run(synthetic(), cfg, func(r Record) {
+			if r.Quantity == ActivityOngoing && r.Minute == 14*60 && r.Date.Equal(days.Date(2026, 11, 23)) {
+				out[r.Subject] = r.Rate
+			}
+		})
+		return out
+	}
+	cfg := config()
+	cfg.Methods = []string{Layer12}
+	base := collect(cfg)
+	gp := rate.Prior{Alpha: 0.1, Beta: 10}
+	cfg.GroupPrior = &gp
+	withGroup := collect(cfg)
+	if withGroup["e7"] != base["e7"] {
+		t.Errorf("individual rate changed: %v → %v", base["e7"], withGroup["e7"])
+	}
+	if withGroup["g:遊び"] >= base["g:遊び"] {
+		t.Errorf("group prior not applied: %v → %v", base["g:遊び"], withGroup["g:遊び"])
+	}
+}
