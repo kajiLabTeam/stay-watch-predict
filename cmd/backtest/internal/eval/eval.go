@@ -15,6 +15,7 @@ import (
 	"github.com/kajiLabTeam/stay-watch-predict/days"
 	"github.com/kajiLabTeam/stay-watch-predict/gmm"
 	"github.com/kajiLabTeam/stay-watch-predict/rate"
+	"github.com/kajiLabTeam/stay-watch-predict/score"
 	"github.com/kajiLabTeam/stay-watch-predict/session"
 )
 
@@ -37,6 +38,12 @@ const (
 	ActivityOngoing = "activity_ongoing" // activity/group × hour: goes on ≥ 20 min in a row within [H, H+1)
 	NoShow          = "noshow"           // person not arrived by H:00: will still arrive
 	TemporaryExit   = "temporary_exit"   // each exit: comes back the same day
+	// SuccessStart and SuccessOngoing are the success score of an
+	// activity or group for the next day (no live state): P(enough
+	// interested members present) × the chance it starts (goes on ≥ 20
+	// minutes) in the hour. The outcome is that it started (went on).
+	SuccessStart   = "success_start"
+	SuccessOngoing = "success_ongoing"
 )
 
 // ActivityQuantities lists the activity quantities.
@@ -74,6 +81,11 @@ type Dataset struct {
 	Closed     days.Set
 	Activities []ActivityLog
 	Groups     []Group
+	// Interest lists, per event, the backend user IDs of the members
+	// interested in it; MinNumber is each event's minimum number of
+	// players. Both are needed for the success score and may be nil.
+	Interest  map[uint][]int64
+	MinNumber map[uint]int
 }
 
 // Config controls a run.
@@ -89,6 +101,11 @@ type Config struct {
 	ActiveWeeks int
 	Weighting   days.Weighting
 	Prior       rate.Prior
+	// GroupPrior, when set, is the prior for groups (Prior is then used
+	// for people and individual activities only).
+	GroupPrior *rate.Prior
+	// Times, when set, receives each representative-time prediction.
+	Times func(TimeRecord)
 	// FromHour and ToHour bound the evaluated hours: [FromHour, ToHour).
 	FromHour, ToHour int
 }
@@ -100,6 +117,20 @@ type Record struct {
 	Minute                           int
 	Pred                             float64
 	Actual                           bool
+	// HistoryWeeks is how many weeks of history the prediction had;
+	// Rate is the layer-12 daily rate r of the subject that day.
+	HistoryWeeks int
+	Rate         float64
+}
+
+// TimeRecord is a representative time of a day the person came: the
+// predicted visit (departure) time and the actual first visit (last
+// departure), in minutes.
+type TimeRecord struct {
+	Subject      string
+	Date         time.Time
+	Kind         string // "visit" or "departure"
+	Pred, Actual float64
 }
 
 // Run evaluates every open day in [cfg.From, cfg.To] and calls emit for
@@ -118,17 +149,23 @@ func Run(ds Dataset, cfg Config, emit func(Record)) error {
 			acts = append(acts, l)
 		}
 	}
-	subjects := buildSubjects(acts, ds.Groups)
+	subjects := buildSubjects(acts, ds.Groups, ds.Interest, ds.MinNumber)
 	for _, d := range days.Open(cfg.From, days.Of(cfg.To).AddDate(0, 0, 1), ds.Closed) {
+		models := map[int64]gmm.Person{}
 		for _, p := range people {
+			if p.first.Before(d) {
+				models[p.user] = personModel(p, d, ds.Closed, cfg).model
+			}
 			evalPerson(p, d, ds.Closed, cfg, emit)
 		}
 		for _, s := range subjects {
-			evalSubject(s, d, ds.Closed, cfg, emit)
+			evalSubject(s, d, ds.Closed, cfg, models, emit)
 		}
 	}
 	return nil
 }
+
+func weeksBetween(lo, d time.Time) int { return int(d.Sub(lo).Hours() / 24 / 7) }
 
 func has(methods []string, m string) bool { return slices.Contains(methods, m) }
 
@@ -143,6 +180,7 @@ type personDay struct {
 
 type person struct {
 	id    string
+	user  int64
 	first time.Time
 	byDay map[time.Time]*personDay
 	dates []time.Time // sorted
@@ -178,6 +216,7 @@ func groupStays(stays []Stay) []*person {
 	for i, id := range ids {
 		p := byUser[id]
 		p.id = fmt.Sprintf("u%03d", i+1)
+		p.user = id
 		for d, pd := range p.byDay {
 			sort.Slice(pd.ivs, func(a, b int) bool { return pd.ivs[a].start < pd.ivs[b].start })
 			pd.visit = pd.ivs[0].start
@@ -232,24 +271,18 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 			return
 		}
 	}
-	lo := historyStart(p.first, d, cfg.TrainWeeks)
-	open := days.OnWeekday(days.Open(lo, d, closed), d.Weekday())
+	pm := personModel(p, d, closed, cfg)
+	lo, open, pr, r := pm.lo, pm.open, pm.model, pm.model.R
 	today := p.byDay[d]
-
-	// Layer 1 + 2.
-	occurred := days.Set{}
-	var visits, departs []float64
-	for _, x := range open {
-		if pd := p.byDay[x]; pd != nil {
-			occurred.Add(x)
-			visits = append(visits, pd.visit)
-			departs = append(departs, pd.depart)
+	hw := weeksBetween(lo, d)
+	if cfg.Times != nil && today != nil {
+		if pr.Visit != nil {
+			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "visit", Pred: pr.Visit.Representative(), Actual: today.visit})
+		}
+		if pr.Depart != nil {
+			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "departure", Pred: pr.Depart.Representative(), Actual: today.depart})
 		}
 	}
-	r := rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)
-	pr := gmm.Person{R: r}
-	pr.Visit, _ = gmm.Fit(visits)
-	pr.Depart, _ = gmm.Fit(departs)
 
 	// Legacy: every history day on the weekday (it has no closed days),
 	// rounded to 30 minutes, divided by weeks since the first log.
@@ -272,7 +305,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 		tf := float64(t)
 		actual := today.presentAt(tf)
 		rec := func(m string, pred float64) {
-			emit(Record{Method: m, Quantity: Presence, Scope: ScopeAll, Subject: p.id, Date: d, Minute: t, Pred: pred, Actual: actual})
+			emit(Record{Method: m, Quantity: Presence, Scope: ScopeAll, Subject: p.id, Date: d, Minute: t, Pred: pred, Actual: actual, HistoryWeeks: hw, Rate: r})
 		}
 		if has(cfg.Methods, Layer12) {
 			rec(Layer12, pr.Present(tf))
@@ -304,7 +337,7 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 			break
 		}
 		emit(Record{Method: Layer12, Quantity: NoShow, Scope: ScopeAll, Subject: p.id, Date: d, Minute: h * 60,
-			Pred: pr.Remaining(t), Actual: today != nil})
+			Pred: pr.Remaining(t), Actual: today != nil, HistoryWeeks: hw, Rate: r})
 	}
 	// Each exit: predicted chance it is temporary vs. coming back.
 	if today != nil && pr.Depart != nil {
@@ -314,9 +347,34 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 			}
 			back := i+1 < len(today.ivs)
 			emit(Record{Method: Layer12, Quantity: TemporaryExit, Scope: ScopeAll, Subject: p.id, Date: d, Minute: int(iv.end),
-				Pred: 1 - pr.Depart.CDF(iv.end), Actual: back})
+				Pred: 1 - pr.Depart.CDF(iv.end), Actual: back, HistoryWeeks: hw, Rate: r})
 		}
 	}
+}
+
+// personFit is a person's layer-1 × layer-2 model for day d.
+type personFit struct {
+	lo    time.Time
+	open  []time.Time
+	model gmm.Person
+}
+
+func personModel(p *person, d time.Time, closed days.Set, cfg Config) personFit {
+	lo := historyStart(p.first, d, cfg.TrainWeeks)
+	open := days.OnWeekday(days.Open(lo, d, closed), d.Weekday())
+	occurred := days.Set{}
+	var visits, departs []float64
+	for _, x := range open {
+		if pd := p.byDay[x]; pd != nil {
+			occurred.Add(x)
+			visits = append(visits, pd.visit)
+			departs = append(departs, pd.depart)
+		}
+	}
+	pr := gmm.Person{R: rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)}
+	pr.Visit, _ = gmm.Fit(visits)
+	pr.Depart, _ = gmm.Fit(departs)
+	return personFit{lo: lo, open: open, model: pr}
 }
 
 // ---- activities and groups ----
@@ -329,10 +387,15 @@ type subject struct {
 	logs   map[uint][]session.Log // logs per member event
 	starts []time.Time            // start logs, for the legacy method
 	first  time.Time
-	actual map[time.Time][]session.Interval
+	// interested are the backend user IDs of the members interested in
+	// the subject (any member event for a group); minNumber is the
+	// minimum number of players (the smallest of the member events).
+	interested []int64
+	minNumber  int
+	actual     map[time.Time][]session.Interval
 }
 
-func buildSubjects(logs []ActivityLog, groups []Group) []*subject {
+func buildSubjects(logs []ActivityLog, groups []Group, interest map[uint][]int64, minNumber map[uint]int) []*subject {
 	byEvent := map[uint][]ActivityLog{}
 	for _, l := range logs {
 		byEvent[l.Event] = append(byEvent[l.Event], l)
@@ -350,6 +413,21 @@ func buildSubjects(logs []ActivityLog, groups []Group) []*subject {
 		if s := newSubject("g:"+g.Name, g.Name, g.Events, true, byEvent); s != nil {
 			out = append(out, s)
 		}
+	}
+	for _, s := range out {
+		seen := map[int64]bool{}
+		for i, e := range s.events {
+			for _, u := range interest[e] {
+				if !seen[u] {
+					seen[u] = true
+					s.interested = append(s.interested, u)
+				}
+			}
+			if m, ok := minNumber[e]; ok && (i == 0 || s.minNumber == 0 || m < s.minNumber) {
+				s.minNumber = m
+			}
+		}
+		slices.Sort(s.interested)
 	}
 	return out
 }
@@ -450,7 +528,7 @@ var outcome = map[string]func([]session.Interval, int) bool{
 	ActivityOngoing: ongoingIn,
 }
 
-func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func(Record)) {
+func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, models map[int64]gmm.Person, emit func(Record)) {
 	if !s.first.Before(d) {
 		return
 	}
@@ -462,7 +540,12 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 	for _, x := range open {
 		past = append(past, hist[x]...)
 	}
-	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: cfg.Prior})
+	prior := cfg.Prior
+	if s.isGrp && cfg.GroupPrior != nil {
+		prior = *cfg.GroupPrior
+	}
+	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: prior})
+	hw := weeksBetween(lo, d)
 	layer := map[string][]float64{ActivityStart: fc.Start, ActivityEnd: fc.End, ActivityOngoing: fc.Ongoing}
 
 	// Legacy predicts starts only, and not for groups. Its window is put
@@ -483,7 +566,8 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 		for h := cfg.FromHour; h < cfg.ToHour; h++ {
 			actual := happened(s.actual[d], h)
 			rec := func(m string, pred float64) {
-				emit(Record{Method: m, Quantity: q, Scope: s.scope, Subject: s.id, Date: d, Minute: h * 60, Pred: pred, Actual: actual})
+				emit(Record{Method: m, Quantity: q, Scope: s.scope, Subject: s.id, Date: d, Minute: h * 60, Pred: pred, Actual: actual,
+					HistoryWeeks: hw, Rate: fc.Occurrence})
 			}
 			if has(cfg.Methods, Layer12) {
 				rec(Layer12, layer[q][h])
@@ -503,6 +587,39 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 			if has(cfg.Methods, LastWeek) {
 				rec(LastWeek, b2f(len(open) > 0 && happened(hist[open[len(open)-1]], h)))
 			}
+		}
+	}
+	if !has(cfg.Methods, Layer12) || len(s.interested) == 0 {
+		return
+	}
+	// Success score for the day ahead: each interested member's presence
+	// from their day-d model without today's state (score.Tomorrow).
+	members := make([]score.Member, len(s.interested))
+	for i, u := range s.interested {
+		m := models[u]
+		members[i] = score.Member{State: score.Tomorrow, R: m.R}
+		if m.Visit != nil {
+			members[i].Visit = m.Visit.CDF
+		}
+		if m.Depart != nil {
+			members[i].Depart = m.Depart.CDF
+		}
+	}
+	for h := cfg.FromHour; h < cfg.ToHour; h++ {
+		ps := make([]float64, len(members))
+		for i, m := range members {
+			ps[i] = score.Presence(m, h, 0)
+		}
+		for _, c := range []struct {
+			q    string
+			prob float64
+			act  bool
+		}{
+			{SuccessStart, fc.Start[h], startIn(s.actual[d], h)},
+			{SuccessOngoing, fc.Ongoing[h], ongoingIn(s.actual[d], h)},
+		} {
+			emit(Record{Method: Layer12, Quantity: c.q, Scope: s.scope, Subject: s.id, Date: d, Minute: h * 60,
+				Pred: score.Score(ps, s.minNumber, c.prob), Actual: c.act, HistoryWeeks: hw, Rate: fc.Occurrence})
 		}
 	}
 }

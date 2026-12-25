@@ -10,10 +10,16 @@
 //     20 minutes in a row within the hour or not
 //   - noshow: each person not arrived by H:00, arrives later or not
 //   - temporary_exit: each exit, comes back the same day or not
+//   - success_start / success_ongoing: each activity and group with
+//     interested members, every hour, the success score for the day ahead
+//     (P(enough interested members present) × the chance it starts / goes
+//     on ≥ 20 minutes) and whether it started / went on
 //
-// It writes predictions.csv (one row per prediction, people anonymised)
-// and summary.csv (Brier score, log loss and calibration per method,
-// quantity and scope) to -out. The scope of an activity is "individual"
+// It writes predictions.csv (one row per prediction, people anonymised,
+// with the weeks of history and the daily rate r used), summary.csv
+// (Brier score, log loss and calibration per method, quantity and scope)
+// and times.csv (each representative visit / departure time against the
+// actual one, on days the person came) to -out. The scope of an activity is "individual"
 // and that of a group is its name; people are "all".
 //
 // It reads personal data. Run it by hand on the lab machine against a copy
@@ -57,6 +63,8 @@ func main() {
 		windowWeeks = flag.Int("window-weeks", 15, "window K in weeks (weighting=window)")
 		alpha       = flag.Float64("alpha", rate.DefaultPrior.Alpha, "Beta prior α")
 		beta        = flag.Float64("beta", rate.DefaultPrior.Beta, "Beta prior β")
+		groupAlpha  = flag.Float64("group-alpha", -1, "Beta prior α for groups (default: -alpha)")
+		groupBeta   = flag.Float64("group-beta", -1, "Beta prior β for groups (default: -beta)")
 		fromHour    = flag.Int("from-hour", 8, "first evaluated hour")
 		toHour      = flag.Int("to-hour", 22, "evaluated hours end before this hour")
 		out         = flag.String("out", "out", "output directory")
@@ -74,6 +82,16 @@ func main() {
 		Prior:       rate.Prior{Alpha: *alpha, Beta: *beta},
 		FromHour:    *fromHour,
 		ToHour:      *toHour,
+	}
+	if *groupAlpha >= 0 || *groupBeta >= 0 {
+		gp := cfg.Prior
+		if *groupAlpha >= 0 {
+			gp.Alpha = *groupAlpha
+		}
+		if *groupBeta >= 0 {
+			gp.Beta = *groupBeta
+		}
+		cfg.GroupPrior = &gp
 	}
 	var err error
 	if cfg.From, err = time.ParseInLocation(time.DateOnly, *from, jst); err != nil {
@@ -117,18 +135,41 @@ func main() {
 		if ds.Groups, err = loadGroups(sdb); err != nil {
 			log.Fatalf("load groups: %v", err)
 		}
+		if ds.Interest, ds.MinNumber, err = loadInterest(sdb); err != nil {
+			log.Fatalf("load interest: %v", err)
+		}
 	}
-	log.Printf("stays=%d closed=%d activity logs=%d groups=%d", len(ds.Stays), len(ds.Closed), len(ds.Activities), len(ds.Groups))
+	nInterest := 0
+	for _, us := range ds.Interest {
+		nInterest += len(us)
+	}
+	log.Printf("stays=%d closed=%d activity logs=%d groups=%d interests=%d", len(ds.Stays), len(ds.Closed), len(ds.Activities), len(ds.Groups), nInterest)
 
 	if err := run(ds, cfg, *out); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// run evaluates and writes predictions.csv and summary.csv to dir.
+// run evaluates and writes predictions.csv, summary.csv and times.csv to dir.
 func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	tf, err := os.Create(filepath.Join(dir, "times.csv"))
+	if err != nil {
+		return err
+	}
+	defer tf.Close()
+	tw := csv.NewWriter(tf)
+	if err := tw.Write([]string{"subject", "date", "kind", "predicted_min", "actual_min"}); err != nil {
+		return err
+	}
+	var timeErr error
+	cfg.Times = func(t eval.TimeRecord) {
+		if timeErr == nil {
+			timeErr = tw.Write([]string{t.Subject, t.Date.Format(time.DateOnly), t.Kind,
+				strconv.FormatFloat(t.Pred, 'f', 1, 64), strconv.FormatFloat(t.Actual, 'f', 1, 64)})
+		}
 	}
 	pf, err := os.Create(filepath.Join(dir, "predictions.csv"))
 	if err != nil {
@@ -136,7 +177,7 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	}
 	defer pf.Close()
 	pw := csv.NewWriter(pf)
-	if err := pw.Write([]string{"method", "quantity", "scope", "subject", "date", "time", "predicted", "actual"}); err != nil {
+	if err := pw.Write([]string{"method", "quantity", "scope", "subject", "date", "time", "predicted", "actual", "history_weeks", "rate"}); err != nil {
 		return err
 	}
 	sum := metrics.New()
@@ -148,6 +189,7 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 				r.Method, r.Quantity, r.Scope, r.Subject, r.Date.Format(time.DateOnly),
 				fmt.Sprintf("%02d:%02d", r.Minute/60, r.Minute%60),
 				strconv.FormatFloat(r.Pred, 'f', 6, 64), boolStr(r.Actual),
+				strconv.Itoa(r.HistoryWeeks), strconv.FormatFloat(r.Rate, 'f', 4, 64),
 			})
 		}
 	})
@@ -159,6 +201,13 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	}
 	pw.Flush()
 	if err := pw.Error(); err != nil {
+		return err
+	}
+	if timeErr != nil {
+		return timeErr
+	}
+	tw.Flush()
+	if err := tw.Error(); err != nil {
 		return err
 	}
 
@@ -315,6 +364,46 @@ func loadGroups(db *sql.DB) ([]eval.Group, error) {
 		out[i].Events = append(out[i].Events, ev)
 	}
 	return out, rows.Err()
+}
+
+// loadInterest reads, per event, the backend user IDs (stay_watch_id) of
+// the members interested in it, and each event's minimum number.
+func loadInterest(db *sql.DB) (map[uint][]int64, map[uint]int, error) {
+	interest := map[uint][]int64{}
+	rows, err := db.Query(`
+		SELECT eu.event_id, u.stay_watch_id
+		FROM event_users eu JOIN users u ON u.id = eu.user_id
+		WHERE eu.deleted_at IS NULL AND u.deleted_at IS NULL AND u.stay_watch_id > 0`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ev uint
+		var u int64
+		if err := rows.Scan(&ev, &u); err != nil {
+			return nil, nil, err
+		}
+		interest[ev] = append(interest[ev], u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	minNumber := map[uint]int{}
+	mrows, err := db.Query(`SELECT id, min_number FROM events WHERE deleted_at IS NULL`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var ev uint
+		var m int
+		if err := mrows.Scan(&ev, &m); err != nil {
+			return nil, nil, err
+		}
+		minNumber[ev] = m
+	}
+	return interest, minNumber, mrows.Err()
 }
 
 func tableExists(db *sql.DB, name string) (bool, error) {
