@@ -171,3 +171,30 @@ func TestOnlyDaysBeforeTodayAreUsed(t *testing.T) {
 		t.Fatalf("today and later leaked: %v %v %d", a.Occurrence, b.Occurrence, len(a.Intervals))
 	}
 }
+
+func TestSmooth(t *testing.T) {
+	ds := mondays(12)
+	today := ds[len(ds)-1].AddDate(0, 0, 7)
+	opt := Options{Weighting: days.Uniform{}, Prior: DefaultOptions.Prior, Smooth: true, MinStd: 30}
+	// Every Monday 14:00–15:00: one start hour a day, spread around 14:30.
+	d := Forecast([][]session.Log{logs(ds, [4]int{14, 0, 15, 0})}, nil, today, time.Monday, opt)
+	r := d.Occurrence
+	var sum float64
+	for _, p := range d.Start {
+		sum += p
+	}
+	// The day's one start hour is spread, not lost: Σ_H P[H] = r × 1.
+	if !near(sum, r, 1e-6) {
+		t.Errorf("Σ start = %v, want r = %v", sum, r)
+	}
+	// Most of it stays in 14 時台, some goes to 13 時台 and 15 時台.
+	if d.Start[14] < 0.5*r || d.Start[14] >= r || d.Start[13] <= 0 || !near(d.Start[13], d.Start[15], 1e-9) {
+		t.Errorf("start 13h %v 14h %v 15h %v (r %v)", d.Start[13], d.Start[14], d.Start[15], r)
+	}
+	// Without Smooth the share is as counted.
+	opt.Smooth = false
+	c := Forecast([][]session.Log{logs(ds, [4]int{14, 0, 15, 0})}, nil, today, time.Monday, opt)
+	if !near(c.Start[14], r, 1e-9) || c.Start[13] != 0 {
+		t.Errorf("counted: 13h %v 14h %v", c.Start[13], c.Start[14])
+	}
+}
