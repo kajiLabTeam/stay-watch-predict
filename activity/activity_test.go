@@ -49,9 +49,9 @@ func forecast(t *testing.T, ls ...[]session.Log) Day {
 func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
 
 func TestOneSessionADay(t *testing.T) {
-	// Every Monday 14:00–15:00: r = (12+1)/(12+2).
+	// Every Monday 14:00–15:00: r = (12+0.5)/(12+2.5).
 	d := forecast(t, logs(mondays(12), [4]int{14, 0, 15, 0}))
-	r := 13.0 / 14
+	r := 12.5 / 14.5
 	if !near(d.Occurrence, r, 1e-9) {
 		t.Fatalf("r = %v", d.Occurrence)
 	}

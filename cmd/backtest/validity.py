@@ -12,7 +12,11 @@
                    （改善率の基準は、その日より前の評価日の、同じ時間帯の発生率を毎回言う予測。未来は使わない）
   実験 3 安定性    月・時間帯・来訪の多さ（r の 3 分位）・学習データの週数ごとの Brier と改善率
   実験 4 判定      もう来ない（0.05・0.1・0.2）、通知（0.3〜0.7）、board / schedule の下限
-  実験 5 代表時刻  代表時刻と実際の時刻の差の絶対値（中央値・75 パーセンタイル）
+  実験 5 代表時刻  代表時刻と実際の時刻の差の絶対値（中央値・75 パーセンタイル）と、
+                   25〜75 パーセンタイルの幅に実際の時刻が入った割合（50% に近いほど良い）・幅の長さ
+
+成立スコアは、翌日（通知）では活動の確率そのもの（activity_*）になる。当日の board の
+成立スコアは board_start / board_ongoing（各時間帯の H:00 の在室状況で補正したもの）で見る。
 
 95% 区間は、評価日を週（月曜始まり）ごとにまとめて復元抽出して出す（既定 1000 回）。
 最後に、評価実験計画の合格の基準（案）に照らした結果を出す。
@@ -40,7 +44,8 @@ TOP_N = 3
 BOARD_HOURS = (11, 20)  # ダッシュボードに出る時間帯（11〜19 時）
 # 実験 1〜3 で見る量（成立スコアも確率として見る）
 PROB_QUANTITIES = ["presence", "activity_start", "activity_end", "activity_ongoing",
-                   "noshow", "temporary_exit", "success_start", "success_ongoing"]
+                   "noshow", "temporary_exit", "board_start", "board_ongoing"]
+RANGE_TARGET = (0.4, 0.6)  # 25〜75 パーセンタイルの幅に入る割合の合格の範囲（理想は 0.5）
 
 
 def parse_args():
@@ -402,10 +407,10 @@ def main():
         pass_rows.append(("「もう来ない」の誤判定率が 5% 以下になるしきい値がある", best is not None,
                           f"最大の値：{best}" if best is not None else "なし"))
 
-    section("実験 4：通知（翌日の成立スコアの、その日の最大がしきい値以上なら通知）")
+    section("実験 4：通知（翌日の成立スコア＝実施中の確率の、その日の最大がしきい値以上なら通知）")
     so = defaultdict(list)  # (scope, subject, date) → [(h, p, y)]
     for q, s, subj, d, h, p, y, _, _ in rows:
-        if q == "success_ongoing":
+        if q == "activity_ongoing":
             so[(s, subj, d)].append((h, p, y))
     if so:
         nweeks = max(1, len({week_of(d) for d in dates}))
@@ -423,8 +428,8 @@ def main():
                   f"{fmt(hit_any / n if n else float('nan'), 3)} |")
         print("\n通知の数は活動・グループごとの数。1 人に届く数は、その人が関心を持つ活動の数で変わる。")
 
-    for q, title in (("success_start", "board（その時間帯に始まりそうな活動）"),
-                     ("success_ongoing", "schedule（その時間帯に行われていそうな活動）")):
+    for q, title in (("board_start", "board（その時間帯に始まりそうな活動）"),
+                     ("board_ongoing", "schedule（その時間帯に行われていそうな活動、当日）")):
         section(f"実験 4：{title}の下限（個別の活動は上位 {TOP_N} 件）")
         ind = defaultdict(list)  # (date, hour) → [(p, y, subject)]
         grp = []  # (scope, p, y)
@@ -443,7 +448,7 @@ def main():
         print("| 下限 | 1 時間あたりの表示数（個別） | 適合率（個別） | 表示した時間帯の割合（遊び） | 適合率（遊び） | 適合率（Switch） | 適合率（ボドゲ） |")
         print("| --- | --- | --- | --- | --- | --- | --- |")
         daily_rows = []
-        lo_h, hi_h = (BOARD_HOURS if q == "success_start" else (0, 24))
+        lo_h, hi_h = (BOARD_HOURS if q == "board_start" else (0, 24))
         ndays = len({d for (d, _h) in ind} | {d for d, *_ in grp_days})
         for fl in FLOORS:
             day_ind = defaultdict(int)
@@ -475,40 +480,73 @@ def main():
                 cells.append((len(sel) / len(gs) if gs else float("nan"), sum(sel) / len(sel) if sel else float("nan")))
             print(f"| {fl} | {shown / max(1, len(ind)):.2f} | {fmt(hit / shown if shown else float('nan'), 3)} | "
                   f"{fmt(cells[0][0], 3)} | {fmt(cells[0][1], 3)} | {fmt(cells[1][1], 3)} | {fmt(cells[2][1], 3)} |")
-        span = f"{lo_h}〜{hi_h - 1} 時" if q == "success_start" else "評価した時間帯すべて"
+        span = f"{lo_h}〜{hi_h - 1} 時" if q == "board_start" else "評価した時間帯すべて"
         print(f"\n1 日あたり（{span}、{ndays} 日の平均）\n")
         print("| 下限 | 個別の活動の表示（延べ、時間帯 × 活動） | 表示された個別の活動の種類 | 個別の活動が 1 つでも出た日の割合 | 遊びが出た時間帯 | Switch が出た時間帯 | ボドゲが出た時間帯 |")
         print("| --- | --- | --- | --- | --- | --- | --- |")
         for fl, a1, a2, a3, g1, g2, g3 in daily_rows:
             print(f"| {fl} | {a1:.2f} | {a2:.2f} | {a3:.2f} | {g1:.2f} | {g2:.2f} | {g3:.2f} |")
 
-    section("実験 5：代表時刻（実際の最初の入室・最後の退室との差の絶対値、分）")
+    section("実験 5：代表時刻と幅（実際の最初の入室・最後の退室と比べる）")
     tpath = os.path.join(args.dir, "times.csv")
     if os.path.exists(tpath):
-        by = defaultdict(lambda: defaultdict(list))
+        by = defaultdict(lambda: defaultdict(list))  # kind → week → [(abs err, in range, width)]
+        has_range = False
         with open(tpath, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
                 d = r["date"]
                 if (args.date_from and d < args.date_from) or (args.date_to and d > args.date_to):
                     continue
-                by[r["kind"]][week_of(d)].append(abs(float(r["predicted_min"]) - float(r["actual_min"])))
-        print("| 種類 | 件数 | 中央値 [95%] | 75 パーセンタイル |")
-        print("| --- | --- | --- | --- |")
+                a = float(r["actual_min"])
+                lo, hi = r.get("predicted_lo_min"), r.get("predicted_hi_min")
+                if lo not in (None, "") and hi not in (None, ""):
+                    has_range = True
+                    lo, hi = float(lo), float(hi)
+                    inside, width = (1 if lo <= a <= hi else 0), hi - lo
+                else:
+                    inside, width = None, None
+                by[r["kind"]][week_of(d)].append((abs(float(r["predicted_min"]) - a), inside, width))
+
+        def boot(ws, stat):
+            vals = []
+            for _ in range(args.iterations):
+                smp = [x for w in (rng.choice(ws) for _ in ws) for x in w]
+                v = stat(smp)
+                if v is not None:
+                    vals.append(v)
+            vals.sort()
+            return (vals[int(0.025 * len(vals))], vals[max(0, int(0.975 * len(vals)) - 1)]) if vals else (float("nan"),) * 2
+
+        def median(v):
+            v = sorted(v)
+            return v[len(v) // 2] if v else None
+
+        print("| 種類 | 件数 | 代表時刻との差の中央値 [95%] | 差の 75 パーセンタイル | 幅に入った割合 [95%] | 幅の長さの中央値 [95%] |")
+        print("| --- | --- | --- | --- | --- | --- |")
         for kind in ("visit", "departure"):
             weeks = by.get(kind)
             if not weeks:
                 continue
-            allv = sorted(v for w in weeks.values() for v in w)
-            med = allv[len(allv) // 2]
-            p75 = allv[int(0.75 * (len(allv) - 1))]
             ws = list(weeks.values())
-            boots = []
-            for _ in range(args.iterations):
-                smp = sorted(v for w in (rng.choice(ws) for _ in ws) for v in w)
-                boots.append(smp[len(smp) // 2])
-            boots.sort()
-            c = (boots[int(0.025 * len(boots))], boots[int(0.975 * len(boots)) - 1])
-            print(f"| {'来訪' if kind == 'visit' else '退室'} | {len(allv)} | {med:.0f} [{c[0]:.0f}, {c[1]:.0f}] | {p75:.0f} |")
+            allx = [x for w in ws for x in w]
+            errs = sorted(x[0] for x in allx)
+            p75 = errs[int(0.75 * (len(errs) - 1))]
+            c_err = boot(ws, lambda smp: median([x[0] for x in smp]))
+            cover = width = None
+            c_cov = c_wid = (float("nan"),) * 2
+            if has_range:
+                cover = sum(x[1] for x in allx) / len(allx)
+                width = median([x[2] for x in allx])
+                c_cov = boot(ws, lambda smp: sum(x[1] for x in smp) / len(smp) if smp else None)
+                c_wid = boot(ws, lambda smp: median([x[2] for x in smp]))
+                pass_rows.append((f"代表時刻の幅（{'来訪' if kind == 'visit' else '退室'}）：幅に入った割合の 95% 区間が "
+                                  f"{RANGE_TARGET[0]}〜{RANGE_TARGET[1]} に入る",
+                                  c_cov[0] >= RANGE_TARGET[0] and c_cov[1] <= RANGE_TARGET[1], f"{fmt(cover, 3)} {ci(c_cov, 3)}"))
+            print(f"| {'来訪' if kind == 'visit' else '退室'} | {len(allx)} | {median(errs):.0f} [{c_err[0]:.0f}, {c_err[1]:.0f}] | {p75:.0f} | "
+                  f"{fmt(cover, 3)} {ci(c_cov, 3)} | {fmt(width, 0)} {ci(c_wid, 0)} |")
+        if not has_range:
+            print("\ntimes.csv に幅の列がない（検証コマンドが古い）")
+        print("\n幅は来る日の時刻の分布の 25〜75 パーセンタイル。「来る日の半分は、この間に来る（帰る）」という意味なので、入った割合は 0.5 が理想。")
     else:
         print("times.csv がない（検証コマンドが古い）")
 

@@ -14,8 +14,11 @@ type Prior struct {
 	Alpha, Beta float64
 }
 
-// DefaultPrior counts as one day with and one day without the event.
-var DefaultPrior = Prior{Alpha: 1, Beta: 1}
+// DefaultPrior is the prior used for every rate (visits, activities,
+// groups, coming back from a temporary exit): a prior mean of 0.2 worth
+// 2.5 days. It was chosen on the selection period (2026-06 to 09) over
+// α = β = 1, because most people and activities are absent on most days.
+var DefaultPrior = Prior{Alpha: 0.5, Beta: 2}
 
 // Observation is one open day: its weight and whether the event happened.
 type Observation struct {

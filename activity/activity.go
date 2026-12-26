@@ -42,17 +42,22 @@ const (
 	MinOngoing = 20.0
 )
 
-// Options are the settings of layer 1.
+// Options are the settings. They are the same for every activity and
+// group, and the same as for people.
 type Options struct {
 	Weighting days.Weighting
 	Prior     rate.Prior
+	// MinStd is the floor on the standard deviation of the start and end
+	// time distributions (gmm.MinStd when 0).
+	MinStd float64
 }
 
-// DefaultOptions are the initial values of the plan (half-life 8 weeks,
-// α = β = 1).
+// DefaultOptions are the shared defaults: half-life 8 weeks, the shared
+// prior rate.DefaultPrior and the floor gmm.MinStd.
 var DefaultOptions = Options{
 	Weighting: days.HalfLife{Weeks: days.DefaultHalfLifeWeeks},
 	Prior:     rate.DefaultPrior,
+	MinStd:    gmm.MinStd,
 }
 
 // Day is the forecast of an activity for one weekday.
@@ -156,12 +161,12 @@ func FromIntervals(ivs []session.Interval, openDays []time.Time, today time.Time
 	r := rate.Rate(rate.Observe(openDays, occurred, today, opt.Weighting), opt.Prior)
 	res.Occurrence = r
 
-	if fs, err := gmm.Fit(starts); err == nil {
+	if fs, err := gmm.FitFloor(starts, opt.MinStd); err == nil {
 		for h := range Hours {
 			res.Start[h] = clamp01(r * nStart.atLeastOne(window(fs, h)))
 		}
 	}
-	if fe, err := gmm.Fit(ends); err == nil {
+	if fe, err := gmm.FitFloor(ends, opt.MinStd); err == nil {
 		for h := range Hours {
 			res.End[h] = clamp01(r * nEnd.atLeastOne(window(fe, h)))
 		}
@@ -170,7 +175,7 @@ func FromIntervals(ivs []session.Interval, openDays []time.Time, today time.Time
 	for _, iv := range used {
 		begins = append(begins, iv.Start)
 	}
-	if fb, err := gmm.Fit(begins); err == nil {
+	if fb, err := gmm.FitFloor(begins, opt.MinStd); err == nil {
 		q := ongoingPerSession(fb, durations)
 		for h := range Hours {
 			res.Ongoing[h] = clamp01(r * nAll.atLeastOne(q[h]))

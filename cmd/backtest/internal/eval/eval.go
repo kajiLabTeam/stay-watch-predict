@@ -37,14 +37,23 @@ const (
 	ActivityEnd     = "activity_end"     // activity/group × hour: a session ends in [H, H+1)
 	ActivityOngoing = "activity_ongoing" // activity/group × hour: goes on ≥ 20 min in a row within [H, H+1)
 	NoShow          = "noshow"           // person not arrived by H:00: will still arrive
-	TemporaryExit   = "temporary_exit"   // each exit: comes back the same day
-	// SuccessStart and SuccessOngoing are the success score of an
-	// activity or group for the next day (no live state): P(enough
-	// interested members present) × the chance it starts (goes on ≥ 20
-	// minutes) in the hour. The outcome is that it started (went on).
-	SuccessStart   = "success_start"
-	SuccessOngoing = "success_ongoing"
+	// TemporaryExit: each exit, every 10 minutes from leaving until coming
+	// back (or 24:00) while still away: comes back the same day.
+	TemporaryExit = "temporary_exit"
+	// BoardStart and BoardOngoing are the success score of an activity or
+	// group as the board shows it at H:00 of the same day: the activity's
+	// probability for hour H, scaled by how much more likely than usual it
+	// is that enough interested members are in the room, from their state
+	// at H:00 (in the room, stepped out, not arrived, not coming). The
+	// outcome is that it started (went on ≥ 20 minutes) in hour H. For the
+	// day ahead (notifications) the score equals activity_start /
+	// activity_ongoing, so there is no separate quantity for it.
+	BoardStart   = "board_start"
+	BoardOngoing = "board_ongoing"
 )
+
+// NotComingThreshold is θ_absent used for the board's live state.
+const NotComingThreshold = score.DefaultAbsentThreshold
 
 // ActivityQuantities lists the activity quantities.
 var ActivityQuantities = []string{ActivityStart, ActivityEnd, ActivityOngoing}
@@ -99,11 +108,13 @@ type Config struct {
 	// ActiveWeeks: a person is evaluated on d only if they stayed at least
 	// once in the ActiveWeeks weeks before d.
 	ActiveWeeks int
-	Weighting   days.Weighting
-	Prior       rate.Prior
-	// GroupPrior, when set, is the prior for groups (Prior is then used
-	// for people and individual activities only).
-	GroupPrior *rate.Prior
+	// Weighting, Prior and MinStd are shared by every prediction (people,
+	// activities, groups, temporary exits).
+	Weighting days.Weighting
+	Prior     rate.Prior
+	// MinStd is the floor on the standard deviation of every time-of-day
+	// GMM, in minutes (gmm.MinStd when 0).
+	MinStd float64
 	// Times, when set, receives each representative-time prediction.
 	Times func(TimeRecord)
 	// FromHour and ToHour bound the evaluated hours: [FromHour, ToHour).
@@ -124,13 +135,14 @@ type Record struct {
 }
 
 // TimeRecord is a representative time of a day the person came: the
-// predicted visit (departure) time and the actual first visit (last
-// departure), in minutes.
+// predicted visit (departure) time, the predicted range [Lo, Hi] (25th to
+// 75th percentile) and the actual first visit (last departure), in
+// minutes.
 type TimeRecord struct {
-	Subject      string
-	Date         time.Time
-	Kind         string // "visit" or "departure"
-	Pred, Actual float64
+	Subject              string
+	Date                 time.Time
+	Kind                 string // "visit" or "departure"
+	Pred, Lo, Hi, Actual float64
 }
 
 // Run evaluates every open day in [cfg.From, cfg.To] and calls emit for
@@ -151,18 +163,25 @@ func Run(ds Dataset, cfg Config, emit func(Record)) error {
 	}
 	subjects := buildSubjects(acts, ds.Groups, ds.Interest, ds.MinNumber)
 	for _, d := range days.Open(cfg.From, days.Of(cfg.To).AddDate(0, 0, 1), ds.Closed) {
-		models := map[int64]gmm.Person{}
+		ctx := dayContext{people: map[int64]*person{}, models: map[int64]personFit{}}
 		for _, p := range people {
 			if p.first.Before(d) {
-				models[p.user] = personModel(p, d, ds.Closed, cfg).model
+				ctx.people[p.user] = p
+				ctx.models[p.user] = personModel(p, d, ds.Closed, cfg)
 			}
 			evalPerson(p, d, ds.Closed, cfg, emit)
 		}
 		for _, s := range subjects {
-			evalSubject(s, d, ds.Closed, cfg, models, emit)
+			evalSubject(s, d, ds.Closed, cfg, ctx, emit)
 		}
 	}
 	return nil
+}
+
+// dayContext holds every person's model for day d, for the success score.
+type dayContext struct {
+	people map[int64]*person
+	models map[int64]personFit
 }
 
 func weeksBetween(lo, d time.Time) int { return int(d.Sub(lo).Hours() / 24 / 7) }
@@ -184,6 +203,7 @@ type person struct {
 	first time.Time
 	byDay map[time.Time]*personDay
 	dates []time.Time // sorted
+	exits []score.Exit
 }
 
 func groupStays(stays []Stay) []*person {
@@ -228,7 +248,30 @@ func groupStays(stays []Stay) []*person {
 		}
 		slices.SortFunc(p.dates, func(a, b time.Time) int { return a.Compare(b) })
 		p.first = p.dates[0]
+		p.exits = score.Exits(p.stays(p.dates))
 		out = append(out, p)
+	}
+	return out
+}
+
+// stays lists the stays of the given days for package score.
+func (p *person) stays(ds []time.Time) []score.Stay {
+	var out []score.Stay
+	for _, d := range ds {
+		for _, iv := range p.byDay[d].ivs {
+			out = append(out, score.Stay{Day: d, Start: iv.start, End: iv.end})
+		}
+	}
+	return out
+}
+
+// pastExits are the exits on open days in [lo, d), all weekdays.
+func (p *person) pastExits(lo, d time.Time, closed days.Set) []score.Exit {
+	var out []score.Exit
+	for _, e := range p.exits {
+		if !e.Day.Before(lo) && e.Day.Before(d) && !closed.Has(e.Day) {
+			out = append(out, e)
+		}
 	}
 	return out
 }
@@ -277,10 +320,12 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 	hw := weeksBetween(lo, d)
 	if cfg.Times != nil && today != nil {
 		if pr.Visit != nil {
-			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "visit", Pred: pr.Visit.Representative(), Actual: today.visit})
+			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "visit", Pred: pr.Visit.Representative(),
+				Lo: pr.Visit.Quantile(0.25), Hi: pr.Visit.Quantile(0.75), Actual: today.visit})
 		}
 		if pr.Depart != nil {
-			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "departure", Pred: pr.Depart.Representative(), Actual: today.depart})
+			cfg.Times(TimeRecord{Subject: p.id, Date: d, Kind: "departure", Pred: pr.Depart.Representative(),
+				Lo: pr.Depart.Quantile(0.25), Hi: pr.Depart.Quantile(0.75), Actual: today.depart})
 		}
 	}
 
@@ -339,15 +384,17 @@ func evalPerson(p *person, d time.Time, closed days.Set, cfg Config, emit func(R
 		emit(Record{Method: Layer12, Quantity: NoShow, Scope: ScopeAll, Subject: p.id, Date: d, Minute: h * 60,
 			Pred: pr.Remaining(t), Actual: today != nil, HistoryWeeks: hw, Rate: r})
 	}
-	// Each exit: predicted chance it is temporary vs. coming back.
-	if today != nil && pr.Depart != nil {
-		for i, iv := range today.ivs {
-			if iv.end >= 1440 {
-				continue
+	// Each exit: every 10 minutes while still away, the chance of coming
+	// back today from the person's past exits (all weekdays).
+	if today != nil {
+		for _, e := range score.Exits(p.stays([]time.Time{d})) {
+			for g := 0.0; e.Left+g < 1440; g += 10 {
+				if e.Back && g >= e.Away {
+					break
+				}
+				emit(Record{Method: Layer12, Quantity: TemporaryExit, Scope: ScopeAll, Subject: p.id, Date: d, Minute: int(e.Left + g),
+					Pred: pm.ret.P(e.Left, g), Actual: e.Back, HistoryWeeks: hw, Rate: r})
 			}
-			back := i+1 < len(today.ivs)
-			emit(Record{Method: Layer12, Quantity: TemporaryExit, Scope: ScopeAll, Subject: p.id, Date: d, Minute: int(iv.end),
-				Pred: 1 - pr.Depart.CDF(iv.end), Actual: back, HistoryWeeks: hw, Rate: r})
 		}
 	}
 }
@@ -357,6 +404,7 @@ type personFit struct {
 	lo    time.Time
 	open  []time.Time
 	model gmm.Person
+	ret   score.ReturnModel
 }
 
 func personModel(p *person, d time.Time, closed days.Set, cfg Config) personFit {
@@ -372,9 +420,10 @@ func personModel(p *person, d time.Time, closed days.Set, cfg Config) personFit 
 		}
 	}
 	pr := gmm.Person{R: rate.Rate(rate.Observe(open, occurred, d, cfg.Weighting), cfg.Prior)}
-	pr.Visit, _ = gmm.Fit(visits)
-	pr.Depart, _ = gmm.Fit(departs)
-	return personFit{lo: lo, open: open, model: pr}
+	pr.Visit, _ = gmm.FitFloor(visits, cfg.MinStd)
+	pr.Depart, _ = gmm.FitFloor(departs, cfg.MinStd)
+	ret := score.NewReturnModel(p.pastExits(lo, d, closed), d, cfg.Weighting, cfg.Prior, cfg.MinStd)
+	return personFit{lo: lo, open: open, model: pr, ret: ret}
 }
 
 // ---- activities and groups ----
@@ -528,7 +577,7 @@ var outcome = map[string]func([]session.Interval, int) bool{
 	ActivityOngoing: ongoingIn,
 }
 
-func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, models map[int64]gmm.Person, emit func(Record)) {
+func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, ctx dayContext, emit func(Record)) {
 	if !s.first.Before(d) {
 		return
 	}
@@ -540,11 +589,7 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, models ma
 	for _, x := range open {
 		past = append(past, hist[x]...)
 	}
-	prior := cfg.Prior
-	if s.isGrp && cfg.GroupPrior != nil {
-		prior = *cfg.GroupPrior
-	}
-	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: prior})
+	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: cfg.Prior, MinStd: cfg.MinStd})
 	hw := weeksBetween(lo, d)
 	layer := map[string][]float64{ActivityStart: fc.Start, ActivityEnd: fc.End, ActivityOngoing: fc.Ongoing}
 
@@ -592,36 +637,77 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, models ma
 	if !has(cfg.Methods, Layer12) || len(s.interested) == 0 {
 		return
 	}
-	// Success score for the day ahead: each interested member's presence
-	// from their day-d model without today's state (score.Tomorrow).
-	members := make([]score.Member, len(s.interested))
-	for i, u := range s.interested {
-		m := models[u]
-		members[i] = score.Member{State: score.Tomorrow, R: m.R}
-		if m.Visit != nil {
-			members[i].Visit = m.Visit.CDF
-		}
-		if m.Depart != nil {
-			members[i].Depart = m.Depart.CDF
-		}
-	}
+	// Success score as the board shows it at H:00 of day d: each
+	// interested member's presence in hour H from their state at H:00
+	// (today) and from their weekday model alone (usual).
 	for h := cfg.FromHour; h < cfg.ToHour; h++ {
-		ps := make([]float64, len(members))
-		for i, m := range members {
-			ps[i] = score.Presence(m, h, 0)
+		now := float64(h * 60)
+		today := make([]float64, len(s.interested))
+		usual := make([]float64, len(s.interested))
+		for i, u := range s.interested {
+			pf, ok := ctx.models[u]
+			if !ok {
+				continue // no history yet: 0 in both
+			}
+			m := member(pf.model)
+			m.State = score.Tomorrow
+			usual[i] = score.Presence(m, h, now)
+			today[i] = score.Presence(liveMember(ctx.people[u], pf, d, now), h, now)
 		}
 		for _, c := range []struct {
 			q    string
 			prob float64
 			act  bool
 		}{
-			{SuccessStart, fc.Start[h], startIn(s.actual[d], h)},
-			{SuccessOngoing, fc.Ongoing[h], ongoingIn(s.actual[d], h)},
+			{BoardStart, fc.Start[h], startIn(s.actual[d], h)},
+			{BoardOngoing, fc.Ongoing[h], ongoingIn(s.actual[d], h)},
 		} {
 			emit(Record{Method: Layer12, Quantity: c.q, Scope: s.scope, Subject: s.id, Date: d, Minute: h * 60,
-				Pred: score.Score(ps, s.minNumber, c.prob), Actual: c.act, HistoryWeeks: hw, Rate: fc.Occurrence})
+				Pred: score.Score(today, usual, s.minNumber, c.prob), Actual: c.act, HistoryWeeks: hw, Rate: fc.Occurrence})
 		}
 	}
+}
+
+func member(m gmm.Person) score.Member {
+	out := score.Member{R: m.R}
+	if m.Visit != nil {
+		out.Visit = m.Visit.CDF
+	}
+	if m.Depart != nil {
+		out.Depart = m.Depart.CDF
+	}
+	return out
+}
+
+// liveMember is the member's state at now on day d, from the stays known
+// by then: in the room, stepped out (with the chance of coming back), not
+// arrived yet, or written off (θ_absent).
+func liveMember(p *person, pf personFit, d time.Time, now float64) score.Member {
+	m := member(pf.model)
+	m.State = score.NotArrived
+	left, came := 0.0, false
+	if pd := p.byDay[d]; pd != nil {
+		for _, iv := range pd.ivs {
+			if iv.start > now {
+				continue
+			}
+			came = true
+			if now < iv.end {
+				m.State = score.InRoom
+				return m
+			}
+			left = math.Max(left, iv.end)
+		}
+	}
+	if came {
+		m.State = score.SteppedOut
+		m.Return = pf.ret.P(left, now-left)
+		return m
+	}
+	if score.IsNotComing(m.R, m.Visit, now, NotComingThreshold) {
+		m.State = score.NotComing
+	}
+	return m
 }
 
 func clamp01(x float64) float64 { return math.Min(1, math.Max(0, x)) }
