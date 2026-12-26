@@ -104,7 +104,9 @@ func TestLayer12LearnsRegularPerson(t *testing.T) {
 			at20 = append(at20, r.Pred)
 		}
 	})
-	if len(at11) == 0 || at11[len(at11)-1] < 0.8 {
+	// The prior (mean 0.2 worth 2.5 days) keeps r below 0.8 with 11
+	// half-life-weighted Mondays.
+	if len(at11) == 0 || at11[len(at11)-1] < 0.7 {
 		t.Errorf("11:00 presence of a regular: %v", at11)
 	}
 	if len(at20) == 0 || at20[len(at20)-1] > 0.05 {
@@ -120,24 +122,6 @@ func TestOnlyPastDataIsUsed(t *testing.T) {
 	_ = Run(ds, cfg, func(Record) { n++ })
 	if n != 0 {
 		t.Fatalf("the first day has no history; got %d records", n)
-	}
-}
-
-func TestTemporaryExitActual(t *testing.T) {
-	var recs []Record
-	_ = Run(synthetic(), config(), func(r Record) {
-		if r.Quantity == TemporaryExit && r.Subject == "u001" && r.Date.Equal(days.Date(2026, 10, 5)) {
-			recs = append(recs, r)
-		}
-	})
-	if len(recs) != 2 {
-		t.Fatalf("got %+v", recs)
-	}
-	if !recs[0].Actual || recs[1].Actual {
-		t.Errorf("12:00 exit comes back, 18:00 exit does not: %+v", recs)
-	}
-	if recs[0].Pred < 0.9 || recs[1].Pred > 0.6 {
-		t.Errorf("predicted temporary: 12:00 %v, 18:00 %v", recs[0].Pred, recs[1].Pred)
 	}
 }
 
@@ -231,7 +215,7 @@ func TestActualIgnoresLogsAfterPeriod(t *testing.T) {
 	}
 }
 
-func TestSuccessScoreAndTimes(t *testing.T) {
+func TestBoardScoreAndTimes(t *testing.T) {
 	ds := synthetic()
 	// Users 1 and 2 like event 7 (14:00–15:00 every Monday); 2 players needed.
 	ds.Interest = map[uint][]int64{7: {1, 2}}
@@ -241,70 +225,112 @@ func TestSuccessScoreAndTimes(t *testing.T) {
 	var times []TimeRecord
 	cfg.Times = func(r TimeRecord) { times = append(times, r) }
 
-	day := days.Date(2026, 11, 23) // Monday with data for both users
-	got := map[string]Record{}
+	both := days.Date(2026, 11, 2)   // user 2 comes (even week)
+	alone := days.Date(2026, 11, 23) // user 2 does not come (odd week)
+	got := map[time.Time]map[string]Record{both: {}, alone: {}}
 	_ = Run(ds, cfg, func(r Record) {
-		if r.Date.Equal(day) && r.Minute == 14*60 && r.Subject == "e7" {
-			got[r.Quantity] = r
+		if m, ok := got[r.Date]; ok && r.Minute == 14*60 && r.Subject == "e7" {
+			m[r.Quantity] = r
 		}
 		if r.Quantity == Presence && r.HistoryWeeks <= 0 {
 			t.Fatalf("presence without history weeks: %+v", r)
 		}
 	})
-	st, on := got[SuccessStart], got[SuccessOngoing]
-	if !st.Actual || !on.Actual {
-		t.Errorf("event 7 started and went on at 14 時: %+v %+v", st, on)
+	// Both in the room at 14:00: more likely than usual, so the score is
+	// above the activity's own probability.
+	b, a := got[both], got[alone]
+	if !b[BoardOngoing].Actual || b[BoardOngoing].Pred <= b[ActivityOngoing].Pred {
+		t.Errorf("both here: board %+v vs activity %v", b[BoardOngoing], b[ActivityOngoing].Pred)
 	}
-	// User 2 comes every other week, so two players are far from certain:
-	// the score is below the ongoing probability itself.
-	if on.Pred <= 0 || on.Pred >= got[ActivityOngoing].Pred {
-		t.Errorf("success ongoing %v vs activity ongoing %v", on.Pred, got[ActivityOngoing].Pred)
+	// User 2 has not come by 14:00 (usually 13:00): less likely than usual.
+	if a[BoardOngoing].Pred >= a[ActivityOngoing].Pred {
+		t.Errorf("user 2 missing: board %v vs activity %v", a[BoardOngoing].Pred, a[ActivityOngoing].Pred)
 	}
-	if st.Rate <= 0 || st.HistoryWeeks < 8 {
-		t.Errorf("rate %v, history weeks %d", st.Rate, st.HistoryWeeks)
+	if b[BoardStart].Rate <= 0 || b[BoardStart].HistoryWeeks < 7 {
+		t.Errorf("rate %v, history weeks %d", b[BoardStart].Rate, b[BoardStart].HistoryWeeks)
 	}
 
 	var visit *TimeRecord
 	for i, r := range times {
-		if r.Subject == "u001" && r.Date.Equal(day) && r.Kind == "visit" {
+		if r.Subject == "u001" && r.Date.Equal(alone) && r.Kind == "visit" {
 			visit = &times[i]
 		}
 	}
 	if visit == nil || visit.Actual != 600 || visit.Pred < 590 || visit.Pred > 610 {
-		t.Errorf("representative visit of u001 on %v: %+v", day, visit)
+		t.Fatalf("representative visit of u001 on %v: %+v", alone, visit)
+	}
+	if !(visit.Lo < visit.Pred && visit.Pred < visit.Hi) {
+		t.Errorf("range [%v, %v] should contain %v", visit.Lo, visit.Hi, visit.Pred)
 	}
 }
 
-func TestNoSuccessWithoutInterest(t *testing.T) {
+func TestNoBoardWithoutInterest(t *testing.T) {
 	cfg := config()
 	cfg.Methods = []string{Layer12}
 	_ = Run(synthetic(), cfg, func(r Record) {
-		if r.Quantity == SuccessStart || r.Quantity == SuccessOngoing {
+		if r.Quantity == BoardStart || r.Quantity == BoardOngoing {
 			t.Fatalf("no interest data, but got %+v", r)
 		}
 	})
 }
 
-func TestGroupPrior(t *testing.T) {
+func TestTemporaryExitEveryTenMinutes(t *testing.T) {
+	// User 1 leaves at 12:00 and is back at 12:30, then leaves for good
+	// at 18:00, every Monday.
+	cfg := config()
+	cfg.Methods = []string{Layer12}
+	day := days.Date(2026, 11, 23)
+	var lunch, home []Record
+	_ = Run(synthetic(), cfg, func(r Record) {
+		if r.Quantity == TemporaryExit && r.Subject == "u001" && r.Date.Equal(day) {
+			if r.Minute < 18*60 {
+				lunch = append(lunch, r)
+			} else {
+				home = append(home, r)
+			}
+		}
+	})
+	// 12:00, 12:10, 12:20 while away; back at 12:30.
+	if len(lunch) != 3 || !lunch[0].Actual || lunch[0].Minute != 12*60 {
+		t.Fatalf("lunch exit: %+v", lunch)
+	}
+	// 18:00 … 23:50, never back.
+	if len(home) != 36 || home[0].Actual {
+		t.Fatalf("final exit: %d records, first %+v", len(home), home[0])
+	}
+	// Lunch time is when this person comes back, 18:00 when they go home;
+	// once away for longer than any comeback (30 minutes), none.
+	if lunch[0].Pred < 0.9 || home[0].Pred > 0.1 {
+		t.Errorf("right after leaving: lunch %v, home %v", lunch[0].Pred, home[0].Pred)
+	}
+	if home[4].Pred != 0 {
+		t.Errorf("away 40 minutes: %v, want 0", home[4].Pred)
+	}
+}
+
+func TestMinStdIsShared(t *testing.T) {
 	collect := func(cfg Config) map[string]float64 {
 		out := map[string]float64{}
 		_ = Run(synthetic(), cfg, func(r Record) {
-			if r.Quantity == ActivityOngoing && r.Minute == 14*60 && r.Date.Equal(days.Date(2026, 11, 23)) {
-				out[r.Subject] = r.Rate
+			if r.Quantity == ActivityStart && r.Minute == 12*60 && r.Date.Equal(days.Date(2026, 11, 23)) {
+				out[r.Subject] = r.Pred
+			}
+			if r.Quantity == Presence && r.Subject == "u001" && r.Minute == 9*60+40 && r.Date.Equal(days.Date(2026, 11, 23)) {
+				out["u001"] = r.Pred
 			}
 		})
 		return out
 	}
 	cfg := config()
 	cfg.Methods = []string{Layer12}
-	base := collect(cfg)
-	gp := rate.Prior{Alpha: 0.1, Beta: 10}
-	cfg.GroupPrior = &gp
-	withGroup := collect(cfg)
-	if withGroup["e7"] != base["e7"] {
-		t.Errorf("individual rate changed: %v → %v", base["e7"], withGroup["e7"])
-	}
-	if withGroup["g:遊び"] >= base["g:遊び"] {
-		t.Errorf("group prior not applied: %v → %v", base["g:遊び"], withGroup["g:遊び"])
+	narrow := collect(cfg)
+	cfg.MinStd = 45
+	wide := collect(cfg)
+	// A wider floor spreads the 14:00 start into 12 時 and the 10:00
+	// arrival before 9:40, for activities, groups and people alike.
+	for _, k := range []string{"e7", "g:遊び", "u001"} {
+		if wide[k] <= narrow[k] {
+			t.Errorf("%s: %v → %v, want higher", k, narrow[k], wide[k])
+		}
 	}
 }

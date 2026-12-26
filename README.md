@@ -10,10 +10,10 @@ DB には依存しない。入力は日付と時刻の列だけで、外部依�
 | --- | --- |
 | `days` | 開室日の判定と、新しさの重み |
 | `rate` | 層 1：その日に起こる確率（重み付き Beta 事前分布） |
-| `gmm` | 層 2：時刻分布（GMM）と代表時刻 |
+| `gmm` | 層 2：時刻分布（GMM）、代表時刻とその幅（25〜75 パーセンタイル） |
 | `session` | 活動ログのセッション化と、グループの合成 |
 | `activity` | 活動・グループの時間帯ごとの確率（始まる・終わる・20 分以上続けて行っている）。1 日に何回も行われる場合も扱う |
-| `score` | メンバーごとの在室確率、成立スコア、「もう来ない」の確率 |
+| `score` | メンバーごとの在室確率、成立スコア、「もう来ない」の確率、一時退室から戻る確率 |
 | `pattern` | 層 3（試作）：1 日の型（来訪時刻 × 滞在時間の 2 次元 GMM）と、曜日ごとの型の割合 |
 | `cmd/backtest` | 過去データでの検証コマンド（別モジュール） |
 
@@ -42,7 +42,7 @@ go run . \
 | --- | --- |
 | `out/predictions.csv` | 手法、量、範囲、匿名 ID（`u001`、`e12`、`g:遊び`）、日付、時刻、予測、実際、学習データの週数、その日の r |
 | `out/summary.csv` | 手法 × 量 × 範囲ごとの n・Brier スコア・対数損失と、キャリブレーションの区間（10 区間）ごとの件数・予測の平均・実際の割合 |
-| `out/times.csv` | 来た日ごとの、代表時刻（来訪・退室）の予測と実際の時刻（分） |
+| `out/times.csv` | 来た日ごとの、代表時刻（来訪・退室）とその幅の予測と、実際の時刻（分） |
 
 量は次のとおり。
 
@@ -53,14 +53,18 @@ go run . \
 | `activity_end` | 活動・グループ × 1 時間 | その 1 時間にセッションが終わった（日付またぎの 24:00 は数えない） |
 | `activity_ongoing` | 活動・グループ × 1 時間 | その 1 時間の中で、20 分以上続けて行われた（前の時間から続いていても、次の時間まで続いてもよい） |
 | `noshow` | H:00 までに来ていない人 × 毎正時 | その後、その日に来た |
-| `temporary_exit` | 退室 1 回 | 同じ日にもう一度入室した |
-| `success_start` / `success_ongoing` | 関心者のいる活動・グループ × 1 時間 | その 1 時間に始まった / 20 分以上続けて行われた（予測は翌日の成立スコア） |
+| `temporary_exit` | 退室 1 回 × 退室から 10 分ごと（戻るか 24:00 まで、まだ戻っていない間） | 同じ日にもう一度入室した |
+| `board_start` / `board_ongoing` | 関心者のいる活動・グループ × 1 時間 | その 1 時間に始まった / 20 分以上続けて行われた（予測は、その時間帯の H:00 の関心者の状況で補正した当日の成立スコア） |
 
 範囲（`scope`）は、人の量では `all`、個別の活動（麻雀など）では `individual`、グループではグループ名（`遊び`、`ボドゲ`、`Switch`）。活動の結果は範囲ごとに別に集計する。`legacy` は個別の活動の `activity_start` だけを予測する（窓は他の手法と同じ [H:00, H+1:00) に揃える）。
 
 実際のセッションは、評価期間の最終日（`-to`）までのログだけで作る。終了の記録がないセッションを補う長さ（中央値）が、後から増えたログで変わらないようにするため。
 
-主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-half-life`、`-window-weeks`、`-alpha` / `-beta`、`-group-alpha` / `-group-beta`（グループだけ別の事前分布にする）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
+主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-half-life`、`-window-weeks`、`-alpha` / `-beta`（既定 0.5 / 2）、`-min-std`（時刻の分布の σ の下限、既定 15 分）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
+
+設定は、人・個別の活動・グループ・一時退室のすべてで共通の 1 つを使う。対象ごとに処理や設定を変えない。
+
+翌日の成立スコア（通知）は、活動の確率（`activity_start` / `activity_ongoing`）そのものになるので、別の量は出さない。成立スコアは「活動の確率 × 今日の P(関心者 ≥ 最低人数) ÷ 普段の P(関心者 ≥ 最低人数)」で、翌日は今日と普段が同じになるため。
 
 個人のデータを扱うので、研究室のマシンで DB のコピーに対して手動で実行する。CI では合成データの単体テストだけを動かす。
 
@@ -84,9 +88,9 @@ python3 brier_ci.py out/predictions.csv --by-month                        # 月�
 手法どうしの比較ではなく、最終的な手法の予測が確率として信頼できるかを確かめるには、`validity.py` を使う。`-out` のディレクトリを渡すと、`predictions.csv` と `times.csv` を読む。
 
 ```sh
-# 最終的な設定：在室と個別の活動は α = 0.5、β = 2、グループは α = β = 1
+# 既定の設定（α = 0.5、β = 2、σ の下限 15 分、半減期 8 週。すべての対象で共通）
 go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-10-01 -to 2026-12-20 \
-  -methods layer12 -alpha 0.5 -beta 2 -group-alpha 1 -group-beta 1 -out validity
+  -methods layer12 -out validity
 python3 validity.py validity > validity/report.md
 ```
 
@@ -95,11 +99,11 @@ python3 validity.py validity > validity/report.md
 | 1. 較正 | ECE、較正の傾きと切片（実際の 0/1 を予測の logit でロジスティック回帰した係数）、10 区間の較正表 |
 | 2. 識別 | AUC、Brier の分解（較正のずれ・識別力・不確かさ）、改善率（その日より前の評価日の、同じ時間帯の発生率を毎回言う予測と比べた Brier の減り方） |
 | 3. 安定性 | 月・時間帯・来訪や発生の多さ（r の 3 分位）・学習データの週数ごとの Brier・改善率・ECE |
-| 4. 判定 | もう来ない（しきい値 0.05・0.1・0.2 の誤判定率）、通知（成立スコアのしきい値 0.3〜0.7 の適合率と数）、board / schedule の下限（上位 3 件の適合率と表示数） |
-| 5. 代表時刻 | 代表時刻と、実際の最初の入室・最後の退室との差の絶対値（中央値・75 パーセンタイル） |
+| 4. 判定 | もう来ない（しきい値 0.05・0.1・0.2 の誤判定率）、通知（翌日の成立スコア＝実施中の確率のしきい値 0.3〜0.7 の適合率と数）、board / schedule の下限（当日の成立スコアの上位 3 件の適合率と表示数） |
+| 5. 代表時刻 | 代表時刻と、実際の最初の入室・最後の退室との差の絶対値（中央値・75 パーセンタイル）。25〜75 パーセンタイルの幅に実際の時刻が入った割合（0.5 が理想）と、幅の長さ |
 
 - 95% 区間は、評価日を週ごとにまとめて復元抽出して出す。最後に、評価実験計画の合格の基準（案）に照らした結果を出す。
-- 成立スコア（`success_start`・`success_ongoing`）は、翌日の予測として計算する。今日の状況（在室中・一時退室中など）による補正は再現しない。そのため、board の下限の評価は、当日の朝の時点の予測についての評価になる。
+- 当日の成立スコア（`board_start`・`board_ongoing`）は、各時間帯の H:00 までの入退室だけで関心者の状況（在室中・一時退室中・まだ来ていない・もう来ない）を作り、その時間帯を予測する。
 - 成立スコアの関心者は、slackbot の `event_users` と `users.stay_watch_id` から読む。backend の `user_id` と同じ ID であることを前提にしている。
 - `predictions.csv` には、学習データの週数（`history_weeks`）と、その日の r（`rate`）の列がある。
 
@@ -120,17 +124,18 @@ python3 validity.py validity > validity/report.md
 cd cmd/backtest
 B='user:pass@tcp(host:3306)/app'; S='user:pass@tcp(host:3306)/slackbot'
 
-# 1. 選択期間で設定の候補を比べる（下の候補は例）
-for opt in "-alpha 1 -beta 1" "-alpha 0.5 -beta 0.5" "-alpha 0.5 -beta 2" \
-           "-weighting window -window-weeks 15" "-weighting uniform"; do
-  o="tune/$(echo $opt | tr -d ' -')"
+# 1. 選択期間で、共通の設定の候補を比べる（σ の下限 × 半減期）
+for std in 15 30 45; do for hl in 4 8 15; do
   go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-06-01 -to 2026-09-30 \
-    -methods layer12 $opt -out "$o" && echo "== $opt" && grep -E '^layer12,(presence|activity_ongoing),' "$o/summary.csv" | grep ',brier,'
-done
+    -methods layer12 -min-std $std -half-life $hl -out "sweep/std${std}_hl${hl}"
+done; done
+python3 sweep.py sweep/std* --reference sweep/std15_hl8 > sweep/report.md
 
 # 2. 選んだ設定で、評価期間を 1 回だけ回す
 go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-10-01 -to 2026-12-20 <選んだ設定> -out eval
 python3 brier_ci.py eval/predictions.csv --by-month
 ```
+
+`sweep.py` は、量 × 範囲ごとの Brier を基準の候補で割った値（相対 Brier）を、量 × 範囲について単純に平均し、いちばん小さい候補を選ぶ。この選び方は、結果を見る前に決めておくためにスクリプトに書いてある。
 
 評価期間の各日も、学習にはその日より前の全データ（選択期間を含む）を使う。分けるのは評価する日だけ。

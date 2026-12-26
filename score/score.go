@@ -1,8 +1,9 @@
-// Package score computes the success score of an activity: the
-// probability that enough interested members are in the room during an
-// hour, times the probability that the activity is going on then. The
-// per-member presence probability p_i(H) is corrected with today's actual
-// state (in the room, stepped out, not arrived yet, written off).
+// Package score computes the success score of an activity in an hour:
+// the probability that the activity takes place then, corrected by how
+// much more (or less) likely than usual it is that enough interested
+// members are in the room today (see Score). The per-member presence
+// probability p_i(H) is corrected with today's actual state (in the room,
+// stepped out, not arrived yet, written off).
 //
 // Time-of-day distributions are passed in as functions, so this package
 // does not depend on how they were fitted.
@@ -10,19 +11,19 @@ package score
 
 import (
 	"math"
-	"slices"
 	"sort"
 	"time"
+
+	"github.com/kajiLabTeam/stay-watch-predict/days"
+	"github.com/kajiLabTeam/stay-watch-predict/gmm"
+	"github.com/kajiLabTeam/stay-watch-predict/rate"
 )
 
 const (
 	// DefaultAbsentThreshold is θ_absent: a member whose probability of
-	// still arriving today falls below it is treated as not coming.
-	DefaultAbsentThreshold = 0.1
-	// DefaultGrace is D for members with too few recorded temporary exits.
-	DefaultGrace = 60.0
-	// MinGaps is the number of temporary exits needed to estimate D.
-	MinGaps = 5
+	// still arriving today falls below it is treated as not coming. 0.2
+	// was chosen in the evaluation (wrong in 4.5% of the cases).
+	DefaultAbsentThreshold = 0.2
 	// LikelyThreshold is the p_i(H) from which a member is listed as
 	// likely to take part.
 	LikelyThreshold = 0.5
@@ -56,10 +57,9 @@ type Member struct {
 	// Visit and Depart are the conditional CDFs of arrival and departure
 	// times (layer 2). Nil when there is no data for this weekday.
 	Visit, Depart CDF
-	// LeftAt is when the member stepped out (SteppedOut only).
-	LeftAt float64
-	// Grace is D in minutes (SteppedOut only); see Grace.
-	Grace float64
+	// Return is the probability of coming back today given that the
+	// member is still away now (SteppedOut only); see ReturnModel.
+	Return float64
 }
 
 // HourWindow returns the six evaluation points of hour H: H:00, H:10, …,
@@ -83,10 +83,6 @@ func Presence(m Member, hour int, now float64) float64 {
 		if hour == nowHour {
 			return 1
 		}
-	case SteppedOut:
-		if now-m.LeftAt >= m.Grace {
-			return 0
-		}
 	}
 	if m.State != Tomorrow && hour < nowHour {
 		return 0
@@ -108,12 +104,11 @@ func presenceAt(m Member, t, now float64) float64 {
 		}
 		return ratio(1-m.Depart(t), 1-m.Depart(now))
 	case SteppedOut:
-		// Treated as in the room until going home; the share of usual
-		// days on which the member has not gone home by t.
+		// Comes back × has not gone home by t (share of usual days).
 		if m.Depart == nil {
-			return 1
+			return clamp01(m.Return)
 		}
-		return 1 - m.Depart(t)
+		return clamp01(m.Return) * (1 - m.Depart(t))
 	case NotArrived:
 		if m.Visit == nil || m.Depart == nil || t < now {
 			return 0
@@ -158,9 +153,18 @@ type Stay struct {
 	Start, End float64
 }
 
-// Gaps returns the lengths of same-day temporary exits: the time from
-// leaving to coming back on the same day.
-func Gaps(stays []Stay) []float64 {
+// Exit is one time a member left the room before 24:00: when, whether
+// they came back the same day, and if so after how many minutes.
+type Exit struct {
+	Day  time.Time
+	Left float64
+	Back bool
+	Away float64
+}
+
+// Exits lists every exit in stays (the last one of a day too, which is
+// not a coming back). Stays ending at 24:00 or later are not exits.
+func Exits(stays []Stay) []Exit {
 	sorted := append([]Stay(nil), stays...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if !sorted[i].Day.Equal(sorted[j].Day) {
@@ -168,28 +172,102 @@ func Gaps(stays []Stay) []float64 {
 		}
 		return sorted[i].Start < sorted[j].Start
 	})
-	var out []float64
-	for i := 1; i < len(sorted); i++ {
-		a, b := sorted[i-1], sorted[i]
-		if a.Day.Equal(b.Day) && b.Start > a.End {
-			out = append(out, b.Start-a.End)
+	var out []Exit
+	for i, a := range sorted {
+		if a.End >= 1440 {
+			continue
 		}
+		e := Exit{Day: a.Day, Left: a.End}
+		for _, b := range sorted[i+1:] {
+			if !b.Day.Equal(a.Day) {
+				break
+			}
+			if b.Start >= a.End {
+				e.Back, e.Away = true, b.Start-a.End
+				break
+			}
+		}
+		out = append(out, e)
 	}
 	return out
 }
 
-// Grace returns D: the 95th percentile of the member's temporary exits,
-// or DefaultGrace with fewer than MinGaps of them.
-func Grace(gaps []float64) float64 {
-	if len(gaps) < MinGaps {
-		return DefaultGrace
+// ReturnModel estimates whether a member who left comes back today,
+// from their past exits (all weekdays, days before today, weighted by w):
+//
+//	p     share of exits followed by coming back (rate.Rate, shared prior)
+//	f_b   time-of-day distribution of exits followed by coming back (GMM)
+//	f_h   time-of-day distribution of exits not followed by one (going home)
+//	S(g)  share of comebacks with an absence longer than g minutes
+//
+// For a member who left at t and has been away for g minutes,
+//
+//	P = p·f_b(t)·S(g) / (p·f_b(t)·S(g) + (1 − p)·f_h(t))
+//
+// so leaving at the usual home time counts as going home, and the longer
+// the absence, the less likely a comeback. It has no settings of its own:
+// the weighting, prior and GMM floor are the shared ones.
+type ReturnModel struct {
+	p            float64
+	back, home   *gmm.Model
+	away, weight []float64
+	sum          float64
+}
+
+// NewReturnModel fits the model to exits before today.
+func NewReturnModel(exits []Exit, today time.Time, w days.Weighting, prior rate.Prior, minStd float64) ReturnModel {
+	today = days.Of(today)
+	var m ReturnModel
+	var obs []rate.Observation
+	var backAt, homeAt []float64
+	for _, e := range exits {
+		if !days.Of(e.Day).Before(today) {
+			continue
+		}
+		wt := w.Weight(days.Of(e.Day), today)
+		obs = append(obs, rate.Observation{Weight: wt, Occurred: e.Back})
+		if e.Back {
+			backAt = append(backAt, e.Left)
+			m.away = append(m.away, e.Away)
+			m.weight = append(m.weight, wt)
+			m.sum += wt
+		} else {
+			homeAt = append(homeAt, e.Left)
+		}
 	}
-	s := slices.Clone(gaps)
-	slices.Sort(s)
-	pos := 0.95 * float64(len(s)-1)
-	lo := int(math.Floor(pos))
-	hi := int(math.Ceil(pos))
-	return s[lo] + (s[hi]-s[lo])*(pos-float64(lo))
+	m.p = rate.Rate(obs, prior)
+	m.back, _ = gmm.FitFloor(backAt, minStd)
+	m.home, _ = gmm.FitFloor(homeAt, minStd)
+	return m
+}
+
+// P is the probability of coming back today after leaving at left and
+// being away for away minutes.
+func (m ReturnModel) P(left, away float64) float64 {
+	if m.sum <= 0 {
+		// No comeback seen yet: only the prior says anything.
+		if away > 0 {
+			return 0
+		}
+		return m.p
+	}
+	var longer float64
+	for i, a := range m.away {
+		if a > away {
+			longer += m.weight[i]
+		}
+	}
+	b, h := m.p*longer/m.sum, 1-m.p
+	// Time of day: with both kinds of exit seen, weigh by how typical
+	// leaving at this time is for each.
+	if m.back != nil && m.home != nil {
+		b *= m.back.PDF(left)
+		h *= m.home.PDF(left)
+	}
+	if b+h <= 0 {
+		return 0
+	}
+	return clamp01(b / (b + h))
 }
 
 // AtLeast returns P(Σ X_i ≥ m) for independent Bernoulli X_i with success
@@ -213,9 +291,25 @@ func AtLeast(ps []float64, m int) float64 {
 	return clamp01(reached)
 }
 
-// Score is P(at least min of the members present) × P(activity going on).
-func Score(presence []float64, min int, ongoing float64) float64 {
-	return AtLeast(presence, min) * clamp01(ongoing)
+// Score is the success score of an activity in an hour:
+//
+//	P(activity) × P_today(N ≥ min) / P_usual(N ≥ min)
+//
+// P(activity) is the activity's own probability for the hour (it starts,
+// or goes on), from its past days. Those days already had the usual
+// turnout, so P(activity) already holds "enough people came" once; the
+// presence of the members must not be multiplied in again. Instead it is
+// scaled by how much more likely than usual it is today that at least min
+// interested members are in the room: today uses today's state, usual the
+// same members as State Tomorrow. For a later day today = usual and the
+// score is P(activity). The result is capped at 1; with usual = 0 the
+// ratio is undefined and P(activity) is returned.
+func Score(today, usual []float64, min int, activity float64) float64 {
+	u := AtLeast(usual, min)
+	if u <= 0 {
+		return clamp01(activity)
+	}
+	return clamp01(activity * AtLeast(today, min) / u)
 }
 
 func ratio(num, den float64) float64 {

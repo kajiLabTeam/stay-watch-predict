@@ -132,3 +132,45 @@ func TestPersonWithoutData(t *testing.T) {
 		t.Error("Remaining without data should be r")
 	}
 }
+
+func TestQuantile(t *testing.T) {
+	m, err := Fit([]float64{600, 610, 620, 630, 640, 650, 660, 670, 680, 690})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []float64{0.25, 0.5, 0.75} {
+		if got := m.CDF(m.Quantile(q)); math.Abs(got-q) > 1e-6 {
+			t.Errorf("CDF(Quantile(%v)) = %v", q, got)
+		}
+	}
+	if lo, hi := m.Quantile(0.25), m.Quantile(0.75); !(lo < 645 && 645 < hi) {
+		t.Errorf("middle half [%v, %v] should contain the centre", lo, hi)
+	}
+}
+
+func TestFitFloor(t *testing.T) {
+	m, err := FitFloor([]float64{600, 600, 600, 600}, 45)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range m.Components {
+		if c.Std < 45 {
+			t.Errorf("std %v below the floor 45", c.Std)
+		}
+	}
+	d, _ := Fit([]float64{600, 600, 600, 600})
+	if d.Components[0].Std != MinStd {
+		t.Errorf("default floor: %v", d.Components[0].Std)
+	}
+}
+
+func TestPDFIntegratesToOne(t *testing.T) {
+	m, _ := Fit([]float64{600, 620, 900, 910, 930})
+	var sum float64
+	for x := 0.0; x < 1440; x += 0.5 {
+		sum += m.PDF(x) * 0.5
+	}
+	if math.Abs(sum-1) > 1e-3 {
+		t.Errorf("∫PDF = %v", sum)
+	}
+}

@@ -32,8 +32,6 @@ const (
 	MinStd = 15.0
 )
 
-var varianceFloor = MinStd * MinStd
-
 // ErrNoData is returned when fitting zero points.
 var ErrNoData = errors.New("gmm: no data")
 
@@ -62,16 +60,26 @@ type Model struct {
 	single     float64 // the only point, when n == 1
 }
 
-// Fit fits the mixture to times (minutes since midnight). Each element
-// is one occurrence, for example the first entry of one day.
-func Fit(times []float64) (*Model, error) {
+// Fit fits the mixture to times (minutes since midnight) with the floor
+// MinStd. Each element is one occurrence, for example the first entry of
+// one day.
+func Fit(times []float64) (*Model, error) { return FitFloor(times, MinStd) }
+
+// FitFloor is Fit with minStd as the lower bound on each component's
+// standard deviation (MinStd when minStd ≤ 0). The same floor is used for
+// people and activities.
+func FitFloor(times []float64, minStd float64) (*Model, error) {
+	if minStd <= 0 {
+		minStd = MinStd
+	}
+	floor := minStd * minStd
 	n := len(times)
 	if n == 0 {
 		return nil, ErrNoData
 	}
 	if n == 1 {
 		return &Model{
-			Components: []Component{{Center: times[0], Std: MinStd, N: 1}},
+			Components: []Component{{Center: times[0], Std: minStd, N: 1}},
 			n:          1,
 			single:     times[0],
 		}, nil
@@ -81,13 +89,13 @@ func Fit(times []float64) (*Model, error) {
 	var best []gaussian
 	bestBIC := math.Inf(1)
 	for k := 1; k <= upper; k++ {
-		comps, ll := fitEM(times, k)
+		comps, ll := fitEM(times, k, floor)
 		if b := bic(ll, k, n); b < bestBIC {
 			bestBIC = b
 			best = comps
 		}
 	}
-	return &Model{Components: assign(times, best), n: n}, nil
+	return &Model{Components: assign(times, best, minStd), n: n}, nil
 }
 
 // N returns the number of points the model was fitted to.
@@ -120,6 +128,38 @@ func (m *Model) Representative() float64 {
 		}
 	}
 	return best.Center
+}
+
+// PDF returns the density of the mixture at t (per minute). A model
+// fitted to a single point is a normal of width MinStd (or the floor
+// used) around it.
+func (m *Model) PDF(t float64) float64 {
+	var p float64
+	for _, c := range m.Components {
+		p += normalPDF(t, c.Center, c.Std) * float64(c.N) / float64(m.n)
+	}
+	return p
+}
+
+// Quantile returns the time t at which CDF(t) = q, for q in (0, 1), found
+// by bisection over [−1440, 2880] minutes. A model fitted to a single
+// point returns that point. The range [Quantile(0.25), Quantile(0.75)] is
+// the middle half of the days: "on half of the days it happens, it happens
+// in this range".
+func (m *Model) Quantile(q float64) float64 {
+	if m.n == 1 {
+		return m.single
+	}
+	lo, hi := -1440.0, 2880.0
+	for range 60 {
+		mid := (lo + hi) / 2
+		if m.CDF(mid) < q {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return (lo + hi) / 2
 }
 
 // Person combines the daily rate r (layer 1) with the conditional time
@@ -191,8 +231,8 @@ type gaussian struct {
 
 // fitEM fits k components by EM from a quantile initialization and
 // returns them with their log-likelihood.
-func fitEM(data []float64, k int) ([]gaussian, float64) {
-	comps := initQuantiles(data, k)
+func fitEM(data []float64, k int, varianceFloor float64) ([]gaussian, float64) {
+	comps := initQuantiles(data, k, varianceFloor)
 	n := len(data)
 	resp := make([][]float64, n)
 	for i := range resp {
@@ -264,7 +304,7 @@ func logLikelihood(data []float64, comps []gaussian) float64 {
 	return ll
 }
 
-func initQuantiles(data []float64, k int) []gaussian {
+func initQuantiles(data []float64, k int, varianceFloor float64) []gaussian {
 	sorted := append([]float64(nil), data...)
 	sort.Float64s(sorted)
 	n := len(sorted)
@@ -290,7 +330,7 @@ func initQuantiles(data []float64, k int) []gaussian {
 
 // assign hard-assigns each point to its most likely component and
 // returns the non-empty components in order of their centres.
-func assign(data []float64, comps []gaussian) []Component {
+func assign(data []float64, comps []gaussian, minStd float64) []Component {
 	buckets := make([][]float64, len(comps))
 	for _, x := range data {
 		best, bestD := 0, math.Inf(-1)
@@ -309,7 +349,7 @@ func assign(data []float64, comps []gaussian) []Component {
 		_, variance := meanVar(b)
 		out = append(out, Component{
 			Center: comps[c].mean,
-			Std:    math.Max(math.Sqrt(variance), MinStd),
+			Std:    math.Max(math.Sqrt(variance), minStd),
 			N:      len(b),
 		})
 	}

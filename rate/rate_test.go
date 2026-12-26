@@ -29,10 +29,16 @@ func TestRateMatchesUnweightedBeta(t *testing.T) {
 		{16, 20, 17.0 / 22},
 	}
 	for _, c := range cases {
-		got := Rate(uniform(c.n, c.hits), DefaultPrior)
+		got := Rate(uniform(c.n, c.hits), Prior{Alpha: 1, Beta: 1})
 		if math.Abs(got-c.want) > 1e-12 {
 			t.Errorf("(%d,%d): got %v, want %v", c.hits, c.n, got, c.want)
 		}
+	}
+}
+
+func TestDefaultPriorMean(t *testing.T) {
+	if got := Rate(nil, DefaultPrior); math.Abs(got-0.2) > 1e-12 {
+		t.Fatalf("got %v, want 0.2", got)
 	}
 }
 
@@ -60,7 +66,7 @@ func TestDailyCountsOnlyOpenWeekdaysBeforeToday(t *testing.T) {
 	occurred := days.NewSet(days.Date(2026, 11, 2), days.Date(2026, 11, 9), days.Date(2026, 11, 30))
 	// Open Mondays: 11/2, 11/9, 11/23 (11/16 closed, 11/30 is today).
 	got := Daily(first, today, time.Monday, closed, occurred, days.Uniform{}, DefaultPrior)
-	if want := (2.0 + 1) / (3 + 2); math.Abs(got-want) > 1e-12 {
+	if want := (2.0 + 0.5) / (3 + 2.5); math.Abs(got-want) > 1e-12 {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }

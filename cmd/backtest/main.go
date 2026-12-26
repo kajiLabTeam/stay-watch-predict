@@ -9,17 +9,18 @@
 //   - activity_ongoing: each activity and group, every hour, going on for
 //     20 minutes in a row within the hour or not
 //   - noshow: each person not arrived by H:00, arrives later or not
-//   - temporary_exit: each exit, comes back the same day or not
-//   - success_start / success_ongoing: each activity and group with
-//     interested members, every hour, the success score for the day ahead
-//     (P(enough interested members present) × the chance it starts / goes
-//     on ≥ 20 minutes) and whether it started / went on
+//   - temporary_exit: each exit, every 10 minutes while still away,
+//     comes back the same day or not
+//   - board_start / board_ongoing: each activity and group with interested
+//     members, every hour H, the success score as the board shows it at
+//     H:00 (members' state at H:00) and whether it started / went on in H
 //
 // It writes predictions.csv (one row per prediction, people anonymised,
 // with the weeks of history and the daily rate r used), summary.csv
 // (Brier score, log loss and calibration per method, quantity and scope)
-// and times.csv (each representative visit / departure time against the
-// actual one, on days the person came) to -out. The scope of an activity is "individual"
+// and times.csv (each representative visit / departure time and its
+// 25–75th percentile range against the actual one, on days the person
+// came) to -out. The scope of an activity is "individual"
 // and that of a group is its name; people are "all".
 //
 // It reads personal data. Run it by hand on the lab machine against a copy
@@ -43,6 +44,7 @@ import (
 	"github.com/kajiLabTeam/stay-watch-predict/cmd/backtest/internal/eval"
 	"github.com/kajiLabTeam/stay-watch-predict/cmd/backtest/internal/metrics"
 	"github.com/kajiLabTeam/stay-watch-predict/days"
+	"github.com/kajiLabTeam/stay-watch-predict/gmm"
 	"github.com/kajiLabTeam/stay-watch-predict/rate"
 	"github.com/kajiLabTeam/stay-watch-predict/session"
 )
@@ -63,8 +65,7 @@ func main() {
 		windowWeeks = flag.Int("window-weeks", 15, "window K in weeks (weighting=window)")
 		alpha       = flag.Float64("alpha", rate.DefaultPrior.Alpha, "Beta prior α")
 		beta        = flag.Float64("beta", rate.DefaultPrior.Beta, "Beta prior β")
-		groupAlpha  = flag.Float64("group-alpha", -1, "Beta prior α for groups (default: -alpha)")
-		groupBeta   = flag.Float64("group-beta", -1, "Beta prior β for groups (default: -beta)")
+		minStd      = flag.Float64("min-std", gmm.MinStd, "floor on the std of every time-of-day GMM, in minutes")
 		fromHour    = flag.Int("from-hour", 8, "first evaluated hour")
 		toHour      = flag.Int("to-hour", 22, "evaluated hours end before this hour")
 		out         = flag.String("out", "out", "output directory")
@@ -80,18 +81,9 @@ func main() {
 		TrainWeeks:  *trainWeeks,
 		ActiveWeeks: *activeWeeks,
 		Prior:       rate.Prior{Alpha: *alpha, Beta: *beta},
+		MinStd:      *minStd,
 		FromHour:    *fromHour,
 		ToHour:      *toHour,
-	}
-	if *groupAlpha >= 0 || *groupBeta >= 0 {
-		gp := cfg.Prior
-		if *groupAlpha >= 0 {
-			gp.Alpha = *groupAlpha
-		}
-		if *groupBeta >= 0 {
-			gp.Beta = *groupBeta
-		}
-		cfg.GroupPrior = &gp
 	}
 	var err error
 	if cfg.From, err = time.ParseInLocation(time.DateOnly, *from, jst); err != nil {
@@ -161,14 +153,15 @@ func run(ds eval.Dataset, cfg eval.Config, dir string) error {
 	}
 	defer tf.Close()
 	tw := csv.NewWriter(tf)
-	if err := tw.Write([]string{"subject", "date", "kind", "predicted_min", "actual_min"}); err != nil {
+	if err := tw.Write([]string{"subject", "date", "kind", "predicted_min", "predicted_lo_min", "predicted_hi_min", "actual_min"}); err != nil {
 		return err
 	}
 	var timeErr error
 	cfg.Times = func(t eval.TimeRecord) {
 		if timeErr == nil {
 			timeErr = tw.Write([]string{t.Subject, t.Date.Format(time.DateOnly), t.Kind,
-				strconv.FormatFloat(t.Pred, 'f', 1, 64), strconv.FormatFloat(t.Actual, 'f', 1, 64)})
+				strconv.FormatFloat(t.Pred, 'f', 1, 64), strconv.FormatFloat(t.Lo, 'f', 1, 64),
+				strconv.FormatFloat(t.Hi, 'f', 1, 64), strconv.FormatFloat(t.Actual, 'f', 1, 64)})
 		}
 	}
 	pf, err := os.Create(filepath.Join(dir, "predictions.csv"))

@@ -5,6 +5,9 @@ import (
 	"math/rand"
 	"testing"
 	"time"
+
+	"github.com/kajiLabTeam/stay-watch-predict/days"
+	"github.com/kajiLabTeam/stay-watch-predict/rate"
 )
 
 func normal(mean, std float64) CDF {
@@ -51,9 +54,24 @@ func TestAtLeastMatchesEnumeration(t *testing.T) {
 }
 
 func TestScore(t *testing.T) {
-	got := Score([]float64{1, 1, 0.5}, 3, 0.4)
-	if math.Abs(got-0.2) > 1e-12 {
-		t.Fatalf("got %v, want 0.5·0.4", got)
+	usual := []float64{0.5, 0.5}
+	// A later day: today = usual, the score is the activity's probability.
+	if got := Score(usual, usual, 2, 0.4); math.Abs(got-0.4) > 1e-12 {
+		t.Fatalf("same turnout: got %v, want 0.4", got)
+	}
+	// Both in the room: P_today = 1, P_usual = 0.25, so 0.1 × 4.
+	if got := Score([]float64{1, 1}, usual, 2, 0.1); math.Abs(got-0.4) > 1e-12 {
+		t.Fatalf("both here: got %v, want 0.4", got)
+	}
+	// One not coming: no game.
+	if got := Score([]float64{1, 0}, usual, 2, 0.4); got != 0 {
+		t.Fatalf("one missing: got %v, want 0", got)
+	}
+	if got := Score([]float64{1, 1}, usual, 2, 0.5); got != 1 {
+		t.Fatalf("cap: got %v, want 1", got)
+	}
+	if got := Score([]float64{1, 1}, []float64{0, 0}, 2, 0.3); got != 0.3 {
+		t.Fatalf("usual 0: got %v, want 0.3", got)
 	}
 }
 
@@ -62,24 +80,22 @@ var leaves1830 = Member{R: 0.9, Visit: normal(hm(10, 0), 30), Depart: normal(hm(
 
 func TestSteppedOutMidday(t *testing.T) {
 	m := leaves1830
-	m.State, m.LeftAt, m.Grace = SteppedOut, hm(13, 0), 60
-	if p := Presence(m, 13, hm(13, 30)); p < 0.95 {
-		t.Errorf("13:00 out, now 13:30: %v, want about 1", p)
+	m.State, m.Return = SteppedOut, 0.8
+	if p := Presence(m, 14, hm(13, 30)); math.Abs(p-0.8) > 0.01 {
+		t.Errorf("out at midday: %v, want about Return", p)
 	}
-	if p := Presence(m, 14, hm(13, 30)); p < 0.95 {
-		t.Errorf("an hour later: %v, want about 1", p)
-	}
-	if p := Presence(m, 14, hm(14, 10)); p != 0 {
-		t.Errorf("past D: %v, want 0", p)
+	m.Return = 0
+	if p := Presence(m, 14, hm(13, 30)); p != 0 {
+		t.Errorf("not coming back: %v, want 0", p)
 	}
 }
 
 func TestSteppedOutAtUsualHomeTime(t *testing.T) {
 	m := leaves1830
-	m.State, m.LeftAt, m.Grace = SteppedOut, hm(18, 30), 60
+	m.State, m.Return = SteppedOut, 0.8
 	p := Presence(m, 18, hm(18, 40))
 	if p < 0.1 || p > 0.6 {
-		t.Errorf("18:30 out, now 18:40: %v, want well below 1", p)
+		t.Errorf("out around 18:30: %v, want well below Return", p)
 	}
 	if later := Presence(m, 19, hm(18, 40)); later >= p {
 		t.Errorf("next hour %v should be lower than %v", later, p)
@@ -142,23 +158,54 @@ func TestNotComingUsesConditionalProbability(t *testing.T) {
 	}
 }
 
-func TestGapsAndGrace(t *testing.T) {
+func TestExits(t *testing.T) {
 	d := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	stays := []Stay{
 		{Day: d, Start: hm(13, 0), End: hm(18, 0)},
 		{Day: d, Start: hm(10, 0), End: hm(12, 0)},
-		{Day: d.AddDate(0, 0, 1), Start: hm(9, 0), End: hm(10, 0)},
+		{Day: d.AddDate(0, 0, 1), Start: hm(9, 0), End: 1440},
 	}
-	gaps := Gaps(stays)
-	if len(gaps) != 1 || gaps[0] != 60 {
-		t.Fatalf("gaps = %v, want [60]", gaps)
+	got := Exits(stays)
+	want := []Exit{{Day: d, Left: hm(12, 0), Back: true, Away: 60}, {Day: d, Left: hm(18, 0)}}
+	if len(got) != len(want) {
+		t.Fatalf("exits = %v, want %v", got, want)
 	}
-	if Grace(gaps) != DefaultGrace {
-		t.Error("fewer than 5 gaps: default D")
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("exits = %v, want %v", got, want)
+		}
 	}
-	g := Grace([]float64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210})
-	if math.Abs(g-200) > 1e-9 {
-		t.Errorf("95th percentile = %v, want 200", g)
+}
+
+func TestReturnModel(t *testing.T) {
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	var exits []Exit
+	// Every day: lunch at about 12:00 for 10–80 minutes, home at about 18:00.
+	for i := range 8 {
+		d := today.AddDate(0, 0, -1-i)
+		exits = append(exits,
+			Exit{Day: d, Left: 715 + float64(i)*2, Back: true, Away: float64(10 * (i + 1))},
+			Exit{Day: d, Left: 1075 + float64(i)*2})
+	}
+	// A future exit must not be used.
+	exits = append(exits, Exit{Day: today, Left: 1080, Back: true, Away: 500})
+	m := NewReturnModel(exits, today, days.Uniform{}, rate.DefaultPrior, 0)
+	if p := m.P(720, 0); p < 0.99 {
+		t.Errorf("leaving at noon: %v, want about 1", p)
+	}
+	if p := m.P(1080, 0); p > 0.01 {
+		t.Errorf("leaving at 18:00: %v, want about 0", p)
+	}
+	// Away 40 at noon: 4 of 8 lunches were longer, still likely.
+	if p := m.P(720, 40); p < 0.9 {
+		t.Errorf("noon, 40 minutes: %v", p)
+	}
+	if p := m.P(720, 90); p != 0 {
+		t.Errorf("longer than any comeback: %v, want 0", p)
+	}
+	// Midway between the two, the share p decides (8.5 / 18.5 with the prior).
+	if p := NewReturnModel(nil, today, days.Uniform{}, rate.DefaultPrior, 0).P(720, 0); math.Abs(p-0.2) > 1e-12 {
+		t.Errorf("no data: %v, want the prior mean", p)
 	}
 }
 
