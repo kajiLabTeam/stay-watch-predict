@@ -11,9 +11,6 @@
 //   - noshow: each person not arrived by H:00, arrives later or not
 //   - temporary_exit: each exit, every 10 minutes while still away,
 //     comes back the same day or not
-//   - board_start / board_ongoing: each activity and group with interested
-//     members, every hour H, the success score as the board shows it at
-//     H:00 (members' state at H:00) and whether it started / went on in H
 //
 // It writes predictions.csv (one row per prediction, people anonymised,
 // with the weeks of history and the daily rate r used), summary.csv

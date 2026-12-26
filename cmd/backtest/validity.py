@@ -15,8 +15,7 @@
   実験 5 代表時刻  代表時刻と実際の時刻の差の絶対値（中央値・75 パーセンタイル）と、
                    25〜75 パーセンタイルの幅に実際の時刻が入った割合（50% に近いほど良い）・幅の長さ
 
-成立スコアは、翌日（通知）では活動の確率そのもの（activity_*）になる。当日の board の
-成立スコアは board_start / board_ongoing（各時間帯の H:00 の在室状況で補正したもの）で見る。
+成立スコアは活動の確率そのもの（board は activity_start、schedule と通知は activity_ongoing）。
 
 95% 区間は、評価日を週（月曜始まり）ごとにまとめて復元抽出して出す（既定 1000 回）。
 最後に、評価実験計画の合格の基準（案）に照らした結果を出す。
@@ -44,7 +43,7 @@ TOP_N = 3
 BOARD_HOURS = (11, 20)  # ダッシュボードに出る時間帯（11〜19 時）
 # 実験 1〜3 で見る量（成立スコアも確率として見る）
 PROB_QUANTITIES = ["presence", "activity_start", "activity_end", "activity_ongoing",
-                   "noshow", "temporary_exit", "board_start", "board_ongoing"]
+                   "noshow", "temporary_exit"]
 RANGE_TARGET = (0.4, 0.6)  # 25〜75 パーセンタイルの幅に入る割合の合格の範囲（理想は 0.5）
 
 
@@ -428,8 +427,8 @@ def main():
                   f"{fmt(hit_any / n if n else float('nan'), 3)} |")
         print("\n通知の数は活動・グループごとの数。1 人に届く数は、その人が関心を持つ活動の数で変わる。")
 
-    for q, title in (("board_start", "board（その時間帯に始まりそうな活動）"),
-                     ("board_ongoing", "schedule（その時間帯に行われていそうな活動、当日）")):
+    for q, title in (("activity_start", "board（その時間帯に始まりそうな活動）"),
+                     ("activity_ongoing", "schedule（その時間帯に行われていそうな活動）")):
         section(f"実験 4：{title}の下限（個別の活動は上位 {TOP_N} 件）")
         ind = defaultdict(list)  # (date, hour) → [(p, y, subject)]
         grp = []  # (scope, p, y)
@@ -448,7 +447,7 @@ def main():
         print("| 下限 | 1 時間あたりの表示数（個別） | 適合率（個別） | 表示した時間帯の割合（遊び） | 適合率（遊び） | 適合率（Switch） | 適合率（ボドゲ） |")
         print("| --- | --- | --- | --- | --- | --- | --- |")
         daily_rows = []
-        lo_h, hi_h = (BOARD_HOURS if q == "board_start" else (0, 24))
+        lo_h, hi_h = (BOARD_HOURS if q == "activity_start" else (0, 24))
         ndays = len({d for (d, _h) in ind} | {d for d, *_ in grp_days})
         for fl in FLOORS:
             day_ind = defaultdict(int)
@@ -480,7 +479,7 @@ def main():
                 cells.append((len(sel) / len(gs) if gs else float("nan"), sum(sel) / len(sel) if sel else float("nan")))
             print(f"| {fl} | {shown / max(1, len(ind)):.2f} | {fmt(hit / shown if shown else float('nan'), 3)} | "
                   f"{fmt(cells[0][0], 3)} | {fmt(cells[0][1], 3)} | {fmt(cells[1][1], 3)} | {fmt(cells[2][1], 3)} |")
-        span = f"{lo_h}〜{hi_h - 1} 時" if q == "board_start" else "評価した時間帯すべて"
+        span = f"{lo_h}〜{hi_h - 1} 時" if q == "activity_start" else "評価した時間帯すべて"
         print(f"\n1 日あたり（{span}、{ndays} 日の平均）\n")
         print("| 下限 | 個別の活動の表示（延べ、時間帯 × 活動） | 表示された個別の活動の種類 | 個別の活動が 1 つでも出た日の割合 | 遊びが出た時間帯 | Switch が出た時間帯 | ボドゲが出た時間帯 |")
         print("| --- | --- | --- | --- | --- | --- | --- |")

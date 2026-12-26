@@ -216,65 +216,6 @@ func TestActualIgnoresLogsAfterPeriod(t *testing.T) {
 	}
 }
 
-func TestBoardScoreAndTimes(t *testing.T) {
-	ds := synthetic()
-	// Users 1 and 2 like event 7 (14:00–15:00 every Monday); 2 players needed.
-	ds.Interest = map[uint][]int64{7: {1, 2}}
-	ds.MinNumber = map[uint]int{7: 2}
-	cfg := config()
-	cfg.Methods = []string{Layer12}
-	var times []TimeRecord
-	cfg.Times = func(r TimeRecord) { times = append(times, r) }
-
-	both := days.Date(2026, 11, 2)   // user 2 comes (even week)
-	alone := days.Date(2026, 11, 23) // user 2 does not come (odd week)
-	got := map[time.Time]map[string]Record{both: {}, alone: {}}
-	_ = Run(ds, cfg, func(r Record) {
-		if m, ok := got[r.Date]; ok && r.Minute == 14*60 && r.Subject == "e7" {
-			m[r.Quantity] = r
-		}
-		if r.Quantity == Presence && r.HistoryWeeks <= 0 {
-			t.Fatalf("presence without history weeks: %+v", r)
-		}
-	})
-	// Both in the room at 14:00: more likely than usual, so the score is
-	// above the activity's own probability.
-	b, a := got[both], got[alone]
-	if !b[BoardOngoing].Actual || b[BoardOngoing].Pred <= b[ActivityOngoing].Pred {
-		t.Errorf("both here: board %+v vs activity %v", b[BoardOngoing], b[ActivityOngoing].Pred)
-	}
-	// User 2 has not come by 14:00 (usually 13:00): less likely than usual.
-	if a[BoardOngoing].Pred >= a[ActivityOngoing].Pred {
-		t.Errorf("user 2 missing: board %v vs activity %v", a[BoardOngoing].Pred, a[ActivityOngoing].Pred)
-	}
-	if b[BoardStart].Rate <= 0 || b[BoardStart].HistoryWeeks < 7 {
-		t.Errorf("rate %v, history weeks %d", b[BoardStart].Rate, b[BoardStart].HistoryWeeks)
-	}
-
-	var visit *TimeRecord
-	for i, r := range times {
-		if r.Subject == "u001" && r.Date.Equal(alone) && r.Kind == "visit" {
-			visit = &times[i]
-		}
-	}
-	if visit == nil || visit.Actual != 600 || visit.Pred < 590 || visit.Pred > 610 {
-		t.Fatalf("representative visit of u001 on %v: %+v", alone, visit)
-	}
-	if !(visit.Lo < visit.Pred && visit.Pred < visit.Hi) {
-		t.Errorf("range [%v, %v] should contain %v", visit.Lo, visit.Hi, visit.Pred)
-	}
-}
-
-func TestNoBoardWithoutInterest(t *testing.T) {
-	cfg := config()
-	cfg.Methods = []string{Layer12}
-	_ = Run(synthetic(), cfg, func(r Record) {
-		if r.Quantity == BoardStart || r.Quantity == BoardOngoing {
-			t.Fatalf("no interest data, but got %+v", r)
-		}
-	})
-}
-
 func TestTemporaryExitEveryTenMinutes(t *testing.T) {
 	// User 1 leaves at 12:00 and is back at 12:30, then leaves for good
 	// at 18:00, every Monday.
@@ -309,29 +250,23 @@ func TestTemporaryExitEveryTenMinutes(t *testing.T) {
 	}
 }
 
-func TestMinStdIsShared(t *testing.T) {
-	collect := func(cfg Config) map[string]float64 {
-		out := map[string]float64{}
-		_ = Run(synthetic(), cfg, func(r Record) {
-			if r.Quantity == ActivityStart && r.Minute == 12*60 && r.Date.Equal(days.Date(2026, 11, 23)) {
-				out[r.Subject] = r.Pred
-			}
-			if r.Quantity == Presence && r.Subject == "u001" && r.Minute == 9*60+40 && r.Date.Equal(days.Date(2026, 11, 23)) {
-				out["u001"] = r.Pred
-			}
-		})
-		return out
-	}
+func TestRepresentativeTimeAndRange(t *testing.T) {
 	cfg := config()
 	cfg.Methods = []string{Layer12}
-	narrow := collect(cfg)
-	cfg.MinStd = 45
-	wide := collect(cfg)
-	// A wider floor spreads the 14:00 start into 12 時 and the 10:00
-	// arrival before 9:40, for activities, groups and people alike.
-	for _, k := range []string{"e7", "g:遊び", "u001"} {
-		if wide[k] <= narrow[k] {
-			t.Errorf("%s: %v → %v, want higher", k, narrow[k], wide[k])
+	var times []TimeRecord
+	cfg.Times = func(r TimeRecord) { times = append(times, r) }
+	day := days.Date(2026, 11, 23)
+	_ = Run(synthetic(), cfg, func(Record) {})
+	var visit *TimeRecord
+	for i, r := range times {
+		if r.Subject == "u001" && r.Date.Equal(day) && r.Kind == "visit" {
+			visit = &times[i]
 		}
+	}
+	if visit == nil || visit.Actual != 600 || visit.Pred < 590 || visit.Pred > 610 {
+		t.Fatalf("representative visit of u001 on %v: %+v", day, visit)
+	}
+	if !(visit.Lo < visit.Pred && visit.Pred < visit.Hi) {
+		t.Errorf("range [%v, %v] should contain %v", visit.Lo, visit.Hi, visit.Pred)
 	}
 }

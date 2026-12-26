@@ -7,29 +7,25 @@
 //     MinOngoing minutes within [H:00, H+1:00), whether it started
 //     before the hour or ends after it.
 //
-// An activity can happen several times a day. Given that the activity
-// happens that day (rate r, layer 1), the number of sessions k follows
-// its past distribution on the weekday, each session's start and end
-// follow GMMs fitted to past sessions (layer 2), and its duration follows
-// the past durations themselves. The duration is not a GMM because the
-// GMM's floor on σ (gmm.MinStd), meant for clock times,
-// would stretch a 10-minute session past MinOngoing. Sessions
-// are taken as independent, so for a quantity whose chance per session
-// is q,
+// Each is r × the share of past days on which the activity happened that
+// had it in hour H:
 //
-//	P = r · Σ_k π_k · (1 − (1 − q)^k)
+//	P[H] = r · Σ_d w_d·[it happened in H on day d] / Σ_d w_d
 //
-// With one session a day this is r·q. The 0:00 and 24:00 of a session
-// cut at midnight are not counted as a start or an end.
+// where d runs over the past days of the weekday on which the activity
+// happened and w_d is the shared recency weight. r (layer 1) is the same
+// as for people. The share is counted directly from the days, with the
+// same definitions as the outcome (StartIn, EndIn, OngoingIn), so a day
+// with several sessions counts the hours they actually covered. The 0:00
+// and 24:00 of a session cut at midnight are not counted as a start or
+// an end.
 package activity
 
 import (
 	"math"
-	"slices"
 	"time"
 
 	"github.com/kajiLabTeam/stay-watch-predict/days"
-	"github.com/kajiLabTeam/stay-watch-predict/gmm"
 	"github.com/kajiLabTeam/stay-watch-predict/rate"
 	"github.com/kajiLabTeam/stay-watch-predict/session"
 )
@@ -47,17 +43,13 @@ const (
 type Options struct {
 	Weighting days.Weighting
 	Prior     rate.Prior
-	// MinStd is the floor on the standard deviation of the start and end
-	// time distributions (gmm.MinStd when 0).
-	MinStd float64
 }
 
-// DefaultOptions are the shared defaults: half-life days.DefaultHalfLifeWeeks, the shared
-// prior rate.DefaultPrior and the floor gmm.MinStd.
+// DefaultOptions are the shared defaults: half-life
+// days.DefaultHalfLifeWeeks and the prior rate.DefaultPrior.
 var DefaultOptions = Options{
 	Weighting: days.HalfLife{Weeks: days.DefaultHalfLifeWeeks},
 	Prior:     rate.DefaultPrior,
-	MinStd:    gmm.MinStd,
 }
 
 // Day is the forecast of an activity for one weekday.
@@ -130,58 +122,73 @@ func FromIntervals(ivs []session.Interval, openDays []time.Time, today time.Time
 	res := empty(used)
 
 	occurred := days.Set{}
-	var starts, ends []float64
-	var durations weighted
-	var nStart, nEnd, nAll counts
-	keys := make([]time.Time, 0, len(byDay))
-	for d := range byDay {
-		keys = append(keys, d)
-	}
-	slices.SortFunc(keys, func(a, b time.Time) int { return a.Compare(b) })
-	for _, d := range keys {
-		day := byDay[d]
+	var start, end, ongoing [Hours]float64
+	var total float64
+	for d, day := range byDay {
 		occurred.Add(d)
 		w := opt.Weighting.Weight(d, today)
-		ks, ke := 0, 0
-		for _, iv := range day {
-			if !iv.FromPrevDay {
-				starts = append(starts, iv.Start)
-				ks++
+		total += w
+		for h := range Hours {
+			if StartIn(day, h) {
+				start[h] += w
 			}
-			if !iv.ToNextDay {
-				ends = append(ends, iv.End)
-				ke++
+			if EndIn(day, h) {
+				end[h] += w
 			}
-			durations.add(iv.End-iv.Start, w)
+			if OngoingIn(day, h) {
+				ongoing[h] += w
+			}
 		}
-		nStart.add(ks, w)
-		nEnd.add(ke, w)
-		nAll.add(len(day), w)
 	}
 	r := rate.Rate(rate.Observe(openDays, occurred, today, opt.Weighting), opt.Prior)
 	res.Occurrence = r
-
-	if fs, err := gmm.FitFloor(starts, opt.MinStd); err == nil {
-		for h := range Hours {
-			res.Start[h] = clamp01(r * nStart.atLeastOne(window(fs, h)))
-		}
+	if total <= 0 {
+		return res
 	}
-	if fe, err := gmm.FitFloor(ends, opt.MinStd); err == nil {
-		for h := range Hours {
-			res.End[h] = clamp01(r * nEnd.atLeastOne(window(fe, h)))
-		}
-	}
-	var begins []float64
-	for _, iv := range used {
-		begins = append(begins, iv.Start)
-	}
-	if fb, err := gmm.FitFloor(begins, opt.MinStd); err == nil {
-		q := ongoingPerSession(fb, durations)
-		for h := range Hours {
-			res.Ongoing[h] = clamp01(r * nAll.atLeastOne(q[h]))
-		}
+	for h := range Hours {
+		res.Start[h] = clamp01(r * start[h] / total)
+		res.End[h] = clamp01(r * end[h] / total)
+		res.Ongoing[h] = clamp01(r * ongoing[h] / total)
 	}
 	return res
+}
+
+// StartIn reports whether a session of the day starts in hour h (not the
+// 0:00 of one carried over from the previous day).
+func StartIn(day []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range day {
+		if !iv.FromPrevDay && lo <= iv.Start && iv.Start < hi {
+			return true
+		}
+	}
+	return false
+}
+
+// EndIn reports whether a session of the day ends in hour h (not the
+// 24:00 of one that goes on into the next day).
+func EndIn(day []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range day {
+		if !iv.ToNextDay && lo <= iv.End && iv.End < hi {
+			return true
+		}
+	}
+	return false
+}
+
+// OngoingIn reports whether some interval of the day covers MinOngoing
+// minutes in a row within hour h. Intervals are merged, so back-to-back
+// sessions (and, for a group, back-to-back activities) count as one
+// stretch.
+func OngoingIn(day []session.Interval, h int) bool {
+	lo, hi := float64(h*60), float64(h*60+60)
+	for _, iv := range day {
+		if math.Min(iv.End, hi)-math.Max(iv.Start, lo) >= MinOngoing {
+			return true
+		}
+	}
+	return false
 }
 
 func empty(ivs []session.Interval) Day {
@@ -191,121 +198,6 @@ func empty(ivs []session.Interval) Day {
 		Ongoing:   make([]float64, Hours),
 		Intervals: ivs,
 	}
-}
-
-// window is the share of the distribution in [H:00, H+1:00).
-func window(m *gmm.Model, h int) float64 {
-	return clamp01(m.CDF(float64(h*60+60)) - m.CDF(float64(h*60)))
-}
-
-// ongoingPerSession returns, per hour, the chance that one session goes
-// on for MinOngoing minutes or more within the hour. A session starting
-// at s with duration u covers [s, s+u); the overlap with [H, H+60) is at
-// least MinOngoing when s ≤ H+60−MinOngoing and u ≥ max(MinOngoing,
-// H+MinOngoing−s). Start s is integrated over the day minute by minute.
-func ongoingPerSession(start *gmm.Model, dur weighted) []float64 {
-	// Start density per minute, restricted to the day.
-	f := make([]float64, 1440)
-	total := start.CDF(1440) - start.CDF(0)
-	if total > 0 {
-		for s := range 1440 {
-			f[s] = (start.CDF(float64(s+1)) - start.CDF(float64(s))) / total
-		}
-	}
-	// Survival of the duration on a half-minute grid: every u used below
-	// is a multiple of ½.
-	tab := dur.atLeastTable(2 * 1440)
-	surv := func(u float64) float64 {
-		i := int(math.Round(2 * u))
-		if i < 0 {
-			i = 0
-		}
-		if i >= len(tab) {
-			return 0
-		}
-		return tab[i]
-	}
-	q := make([]float64, Hours)
-	for h := range Hours {
-		lo := float64(h * 60)
-		var p float64
-		for s := 0; s < 1440; s++ {
-			mid := float64(s) + 0.5
-			if mid > lo+60-MinOngoing {
-				break
-			}
-			p += f[s] * surv(math.Max(MinOngoing, lo+MinOngoing-mid))
-		}
-		q[h] = clamp01(p)
-	}
-	return q
-}
-
-// weighted is a weighted sample of durations.
-type weighted struct {
-	x, w []float64
-	sum  float64
-}
-
-func (s *weighted) add(x, w float64) {
-	s.x = append(s.x, x)
-	s.w = append(s.w, w)
-	s.sum += w
-}
-
-// atLeastTable returns t[i] = weighted share of the sample ≥ i/2, for
-// i in [0, n].
-func (s weighted) atLeastTable(n int) []float64 {
-	t := make([]float64, n+1)
-	if s.sum <= 0 {
-		return t
-	}
-	// Add each weight to the largest index i with i/2 ≤ x, then sum from
-	// the top down.
-	for j, x := range s.x {
-		i := int(math.Floor(2 * x))
-		if i < 0 {
-			continue
-		}
-		if i > n {
-			i = n
-		}
-		t[i] += s.w[j]
-	}
-	for i := n - 1; i >= 0; i-- {
-		t[i] += t[i+1]
-	}
-	for i := range t {
-		t[i] = clamp01(t[i] / s.sum)
-	}
-	return t
-}
-
-// counts is the weighted distribution of the number of sessions (or
-// starts, or ends) on the days the activity happened.
-type counts struct {
-	w   map[int]float64
-	sum float64
-}
-
-func (c *counts) add(k int, w float64) {
-	if c.w == nil {
-		c.w = map[int]float64{}
-	}
-	c.w[k] += w
-	c.sum += w
-}
-
-// atLeastOne is Σ_k π_k (1 − (1 − q)^k).
-func (c *counts) atLeastOne(q float64) float64 {
-	if c.sum <= 0 {
-		return 0
-	}
-	var p float64
-	for k, w := range c.w {
-		p += w / c.sum * (1 - math.Pow(1-q, float64(k)))
-	}
-	return p
 }
 
 func clamp01(x float64) float64 { return math.Min(1, math.Max(0, x)) }
