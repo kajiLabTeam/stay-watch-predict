@@ -13,7 +13,17 @@
 //	P[H] = r · Σ_d w_d·[it happened in H on day d] / Σ_d w_d
 //
 // where d runs over the past days of the weekday on which the activity
-// happened and w_d is the shared recency weight. r (layer 1) is the same
+// happened and w_d is the shared recency weight.
+//
+// With Options.Smooth the share is smoothed over neighbouring hours: a
+// GMM (gmm.FitFloor, the shared floor MinStd) is fitted to the hours that
+// had it (at H:30, one point per day and hour), and
+//
+//	P[H] = r · m · ∫_H f
+//
+// where m is the weighted mean number of such hours per day and ∫_H f the
+// share of the GMM in [H:00, H+1:00). Without it the share is used as
+// counted. r (layer 1) is the same
 // as for people. The share is counted directly from the days, with the
 // same definitions as the outcome (StartIn, EndIn, OngoingIn), so a day
 // with several sessions counts the hours they actually covered. The 0:00
@@ -26,6 +36,7 @@ import (
 	"time"
 
 	"github.com/kajiLabTeam/stay-watch-predict/days"
+	"github.com/kajiLabTeam/stay-watch-predict/gmm"
 	"github.com/kajiLabTeam/stay-watch-predict/rate"
 	"github.com/kajiLabTeam/stay-watch-predict/session"
 )
@@ -43,6 +54,10 @@ const (
 type Options struct {
 	Weighting days.Weighting
 	Prior     rate.Prior
+	// Smooth smooths the hourly share with a GMM; MinStd is its floor on
+	// σ (gmm.MinStd when 0). See the package comment.
+	Smooth bool
+	MinStd float64
 }
 
 // DefaultOptions are the shared defaults: half-life
@@ -145,12 +160,46 @@ func FromIntervals(ivs []session.Interval, openDays []time.Time, today time.Time
 	if total <= 0 {
 		return res
 	}
+	if opt.Smooth {
+		res.Start = smooth(byDay, StartIn, r, total, start, opt.MinStd)
+		res.End = smooth(byDay, EndIn, r, total, end, opt.MinStd)
+		res.Ongoing = smooth(byDay, OngoingIn, r, total, ongoing, opt.MinStd)
+		return res
+	}
 	for h := range Hours {
 		res.Start[h] = clamp01(r * start[h] / total)
 		res.End[h] = clamp01(r * end[h] / total)
 		res.Ongoing[h] = clamp01(r * ongoing[h] / total)
 	}
 	return res
+}
+
+// smooth fits a GMM to the hours (at H:30) that had the quantity and
+// spreads r × the weighted mean number of such hours per day over the
+// day by it. counted holds Σ w_d per hour.
+func smooth(byDay map[time.Time][]session.Interval, in func([]session.Interval, int) bool, r, total float64, counted [Hours]float64, minStd float64) []float64 {
+	out := make([]float64, Hours)
+	var points []float64
+	var hours float64
+	for _, day := range byDay {
+		for h := range Hours {
+			if in(day, h) {
+				points = append(points, float64(h*60+30))
+			}
+		}
+	}
+	for _, c := range counted {
+		hours += c
+	}
+	m, err := gmm.FitFloor(points, minStd)
+	if err != nil {
+		return out
+	}
+	mean := hours / total
+	for h := range Hours {
+		out[h] = clamp01(r * mean * (m.CDF(float64(h*60+60)) - m.CDF(float64(h*60))))
+	}
+	return out
 }
 
 // StartIn reports whether a session of the day starts in hour h (not the

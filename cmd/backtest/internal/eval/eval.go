@@ -99,9 +99,12 @@ type Config struct {
 	// activities, groups, temporary exits).
 	Weighting days.Weighting
 	Prior     rate.Prior
-	// MinStd is the floor on the standard deviation of the time-of-day
-	// GMMs of people and temporary exits, in minutes (gmm.MinStd when 0).
+	// MinStd is the floor on the standard deviation of every time-of-day
+	// GMM, in minutes (gmm.MinStd when 0).
 	MinStd float64
+	// ActivitySmooth smooths the activities' hourly shares with a GMM
+	// (activity.Options.Smooth).
+	ActivitySmooth bool
 	// Times, when set, receives each representative-time prediction.
 	Times func(TimeRecord)
 	// FromHour and ToHour bound the evaluated hours: [FromHour, ToHour).
@@ -532,7 +535,7 @@ func evalSubject(s *subject, d time.Time, closed days.Set, cfg Config, emit func
 	for _, x := range open {
 		past = append(past, hist[x]...)
 	}
-	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: cfg.Prior})
+	fc := activity.FromIntervals(past, open, d, activity.Options{Weighting: cfg.Weighting, Prior: cfg.Prior, Smooth: cfg.ActivitySmooth, MinStd: cfg.MinStd})
 	hw := weeksBetween(lo, d)
 	layer := map[string][]float64{ActivityStart: fc.Start, ActivityEnd: fc.End, ActivityOngoing: fc.Ongoing}
 

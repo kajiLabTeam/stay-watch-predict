@@ -59,7 +59,7 @@ go run . \
 
 実際のセッションは、評価期間の最終日（`-to`）までのログだけで作る。終了の記録がないセッションを補う長さ（中央値）が、後から増えたログで変わらないようにするため。
 
-主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-window-weeks`、`-alpha` / `-beta`（既定 0.5 / 2）、`-min-std`（人と一時退室の時刻の分布の σ の下限、既定 45 分）、`-half-life`（既定 15 週）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
+主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-window-weeks`、`-alpha` / `-beta`（既定 0.5 / 2）、`-min-std`（時刻の分布の σ の下限、既定 45 分）、`-activity-smooth`（活動の時間帯の割合を GMM でなめらかにする。既定はしない）、`-half-life`（既定 15 週）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
 
 設定は、人・個別の活動・グループ・一時退室のすべてで共通の 1 つを使う。対象ごとに処理や設定を変えない。
 
