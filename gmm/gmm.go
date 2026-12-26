@@ -6,7 +6,7 @@
 // initialization, hard assignment to the most likely component), with
 // three changes from the integrated plan:
 //   - times are not rounded to 30 minutes;
-//   - the variance floor is (15 min)², so repeated identical times no
+//   - the variance floor is MinStd² (45 min)², so repeated identical times no
 //     longer produce zero-width components;
 //   - the representative time is the centre of the heaviest component,
 //     not the weighted mean of the centres.
@@ -28,8 +28,10 @@ const (
 	maxEMIters    = 100
 	emTolerance   = 1e-6
 	// MinStd is the lower bound on a component's standard deviation, in
-	// minutes. It also absorbs detection delay.
-	MinStd = 15.0
+	// minutes, shared by people, activities and groups. It also absorbs
+	// detection delay. 45 minutes was chosen on the selection period
+	// (2026-06 to 09) from 15, 30 and 45 minutes with sweep.py.
+	MinStd = 45.0
 )
 
 // ErrNoData is returned when fitting zero points.

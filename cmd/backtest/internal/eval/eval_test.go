@@ -49,6 +49,7 @@ func config() Config {
 		ActiveWeeks: 8,
 		Weighting:   days.HalfLife{Weeks: 8},
 		Prior:       rate.DefaultPrior,
+		MinStd:      15, // the checks below are worked out for σ = 15 minutes
 		FromHour:    8,
 		ToHour:      22,
 	}

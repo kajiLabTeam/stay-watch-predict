@@ -60,7 +60,7 @@ go run . \
 
 実際のセッションは、評価期間の最終日（`-to`）までのログだけで作る。終了の記録がないセッションを補う長さ（中央値）が、後から増えたログで変わらないようにするため。
 
-主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-half-life`、`-window-weeks`、`-alpha` / `-beta`（既定 0.5 / 2）、`-min-std`（時刻の分布の σ の下限、既定 15 分）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
+主なフラグ：`-train-weeks`（学習に使う期間、0 は全期間）、`-weighting halflife|window|uniform`、`-window-weeks`、`-alpha` / `-beta`（既定 0.5 / 2）、`-min-std`（時刻の分布の σ の下限、既定 45 分）、`-half-life`（既定 4 週）、`-from-hour` / `-to-hour`（評価する時間帯、既定 8〜22 時）、`-active-weeks`（直近 K 週に来ていない人は評価しない）。
 
 設定は、人・個別の活動・グループ・一時退室のすべてで共通の 1 つを使う。対象ごとに処理や設定を変えない。
 
@@ -88,7 +88,7 @@ python3 brier_ci.py out/predictions.csv --by-month                        # 月�
 手法どうしの比較ではなく、最終的な手法の予測が確率として信頼できるかを確かめるには、`validity.py` を使う。`-out` のディレクトリを渡すと、`predictions.csv` と `times.csv` を読む。
 
 ```sh
-# 既定の設定（α = 0.5、β = 2、σ の下限 15 分、半減期 8 週。すべての対象で共通）
+# 既定の設定（α = 0.5、β = 2、σ の下限 45 分、半減期 4 週。すべての対象で共通。選択期間で選んだ値）
 go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-10-01 -to 2026-12-20 \
   -methods layer12 -out validity
 python3 validity.py validity > validity/report.md
@@ -109,7 +109,7 @@ python3 validity.py validity > validity/report.md
 
 ### 検証の進め方
 
-検証は、評価日ごとにその日より前のデータだけで学習し直して、その日を予測する（起点を 1 日ずつ進める walk-forward validation）。学習期間は、データの最初の日から評価日の前日まで伸びていく（expanding window）。さらに、新しい週ほど重くする（半減期 8 週）。backend と slackbot も、予測のたびに今日より前の全データを同じ重みで使うので、検証はアプリの動きをそのまま過去の各日で再現したものになる。`-train-weeks K` を付けると、直近 K 週だけを使う（rolling window）。
+検証は、評価日ごとにその日より前のデータだけで学習し直して、その日を予測する（起点を 1 日ずつ進める walk-forward validation）。学習期間は、データの最初の日から評価日の前日まで伸びていく（expanding window）。さらに、新しい週ほど重くする（半減期 4 週）。backend と slackbot も、予測のたびに今日より前の全データを同じ重みで使うので、検証はアプリの動きをそのまま過去の各日で再現したものになる。`-train-weeks K` を付けると、直近 K 週だけを使う（rolling window）。
 
 設定（`-alpha` / `-beta`、`-half-life`、`-weighting`、`-train-weeks` など）を選ぶ期間と、手法を比べる期間は分ける。同じ期間の結果で設定を選ぶと、その期間に合わせた設定になり、結果が実際より良く見えるため。
 
