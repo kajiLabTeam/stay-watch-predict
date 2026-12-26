@@ -13,9 +13,10 @@ import (
 )
 
 // DefaultHalfLifeWeeks is the half-life τ of the recency weight, shared by
-// every prediction. 4 weeks was chosen on the selection period (2026-06 to
-// 09) from 4, 8 and 15 weeks with sweep.py.
-const DefaultHalfLifeWeeks = 4.0
+// every prediction. 15 weeks was chosen on the selection period (2026-06
+// to 09) from 4, 8 and 15 weeks with sweep.py, after activities switched
+// to counting past days (they gain from more days, people lose about 2%).
+const DefaultHalfLifeWeeks = 15.0
 
 // Date returns the calendar date year-month-day.
 func Date(year int, month time.Month, day int) time.Time {
