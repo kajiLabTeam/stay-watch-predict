@@ -43,31 +43,39 @@ func forecast(t *testing.T, ls ...[]session.Log) Day {
 	today := ds[len(ds)-1].AddDate(0, 0, 7)
 	opt := DefaultOptions
 	opt.Weighting = days.Uniform{}
-	// The checks below are worked out for σ = 15 minutes.
-	opt.MinStd = 15
 	return Forecast(ls, nil, today, time.Monday, opt)
 }
 
 func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
 
 func TestOneSessionADay(t *testing.T) {
-	// Every Monday 14:00–15:00: r = (12+0.5)/(12+2.5).
+	// Every Monday 14:00–15:00: r = (12+0.5)/(12+2.5), and every day it
+	// happened it started in 14 時台, ended in 15 時台 and went on in 14 時台.
 	d := forecast(t, logs(mondays(12), [4]int{14, 0, 15, 0}))
 	r := 12.5 / 14.5
 	if !near(d.Occurrence, r, 1e-9) {
 		t.Fatalf("r = %v", d.Occurrence)
 	}
-	// The start (end) distribution is centred on 14:00 (15:00) with
-	// σ = 15 min, so about half of it falls in each neighbouring hour.
-	if !near(d.Start[14]+d.Start[13], r, 0.01) || d.Start[16] > 0.01 {
-		t.Errorf("start: 13h %v 14h %v 16h %v", d.Start[13], d.Start[14], d.Start[16])
+	for h := range Hours {
+		want := func(on bool) float64 {
+			if on {
+				return r
+			}
+			return 0
+		}
+		if !near(d.Start[h], want(h == 14), 1e-9) || !near(d.End[h], want(h == 15), 1e-9) || !near(d.Ongoing[h], want(h == 14), 1e-9) {
+			t.Errorf("%d 時台: start %v end %v ongoing %v", h, d.Start[h], d.End[h], d.Ongoing[h])
+		}
 	}
-	if !near(d.End[15]+d.End[14], r, 0.01) || d.End[12] > 0.01 {
-		t.Errorf("end: 14h %v 15h %v 12h %v", d.End[14], d.End[15], d.End[12])
-	}
-	// 14 時台 is covered for most of the hour; 12 時台 and 17 時台 are not.
-	if d.Ongoing[14] < 0.6 || d.Ongoing[12] > 0.01 || d.Ongoing[17] > 0.01 {
-		t.Errorf("ongoing: 12h %v 14h %v 17h %v", d.Ongoing[12], d.Ongoing[14], d.Ongoing[17])
+}
+
+func TestHalfOfTheDays(t *testing.T) {
+	// 6 Mondays at 10:00–11:00 and 6 at 16:00–17:00: half of the days each.
+	ds := mondays(12)
+	d := forecast(t, logs(ds[:6], [4]int{10, 0, 11, 0}), logs(ds[6:], [4]int{16, 0, 17, 0}))
+	r := 12.5 / 14.5
+	if !near(d.Start[10], r/2, 1e-9) || !near(d.Ongoing[16], r/2, 1e-9) || d.Ongoing[13] != 0 {
+		t.Errorf("start 10h %v ongoing 16h %v 13h %v", d.Start[10], d.Ongoing[16], d.Ongoing[13])
 	}
 }
 
@@ -75,34 +83,44 @@ func TestShortSessionIsNotOngoing(t *testing.T) {
 	// 10 minutes is shorter than MinOngoing, so it never counts as going on.
 	d := forecast(t, logs(mondays(12), [4]int{14, 20, 14, 30}))
 	for h, p := range d.Ongoing {
-		if p > 0.05 {
+		if p != 0 {
 			t.Errorf("ongoing[%d] = %v for a 10-minute session", h, p)
 		}
 	}
-	if d.Start[14] < 0.5 {
+	if d.Start[14] < 0.8 {
 		t.Errorf("start[14] = %v", d.Start[14])
 	}
 }
 
 func TestSeveralSessionsADay(t *testing.T) {
-	// Twice every Monday: 10:30–11:30 and 16:30–17:30. Each start hour
-	// gets about r·½·… of the day's two starts; together with the second
-	// session the chance of a start in 10 時台 or 16 時台 is much more than
-	// the one-session-a-day value would give.
+	// Twice every Monday: 10:30–11:30 and 16:30–17:30. Both happen on
+	// every day it happened, so both hours get the full r.
+	r := 12.5 / 14.5
 	two := forecast(t, logs(mondays(12), [4]int{10, 30, 11, 30}, [4]int{16, 30, 17, 30}))
-	if two.Start[10] < 0.4 || two.Start[16] < 0.4 {
+	if !near(two.Start[10], r, 1e-9) || !near(two.Start[16], r, 1e-9) {
 		t.Errorf("two sessions: start 10h %v 16h %v", two.Start[10], two.Start[16])
 	}
-	if two.Ongoing[11] < 0.4 || two.Ongoing[17] < 0.4 || two.Ongoing[14] > 0.05 {
-		t.Errorf("two sessions: ongoing 11h %v 14h %v 17h %v", two.Ongoing[11], two.Ongoing[14], two.Ongoing[17])
+	// 10:30–11:30 covers 30 minutes of 10 時台 and of 11 時台.
+	if !near(two.Ongoing[10], r, 1e-9) || !near(two.Ongoing[11], r, 1e-9) || two.Ongoing[14] != 0 {
+		t.Errorf("two sessions: ongoing 10h %v 11h %v 14h %v", two.Ongoing[10], two.Ongoing[11], two.Ongoing[14])
 	}
-	// The same start times split over two activities of a group give the
+	// The same sessions split over two activities of a group give the
 	// same day.
 	grp := forecast(t, logs(mondays(12), [4]int{10, 30, 11, 30}), logs(mondays(12), [4]int{16, 30, 17, 30}))
 	for h := range Hours {
 		if !near(grp.Start[h], two.Start[h], 1e-9) || !near(grp.Ongoing[h], two.Ongoing[h], 1e-9) {
 			t.Fatalf("hour %d: group %v/%v vs one activity %v/%v", h, grp.Start[h], grp.Ongoing[h], two.Start[h], two.Ongoing[h])
 		}
+	}
+}
+
+func TestOngoingIn(t *testing.T) {
+	iv := func(a, b float64) []session.Interval { return []session.Interval{{Start: a, End: b}} }
+	if !OngoingIn(iv(14*60+40, 15*60), 14) || OngoingIn(iv(14*60+41, 15*60), 14) {
+		t.Error("20 minutes counts, 19 does not")
+	}
+	if !OngoingIn(iv(13*60, 16*60), 14) {
+		t.Error("a session over the whole hour counts")
 	}
 }
 
@@ -121,7 +139,7 @@ func TestMidnightIsNotAStartOrEnd(t *testing.T) {
 			t.Errorf("Monday end[%d] = %v; 24:00 is not an end", h, p)
 		}
 	}
-	if mon.Start[23] < 0.4 || mon.Ongoing[23] < 0.4 {
+	if mon.Start[23] < 0.8 || mon.Ongoing[23] < 0.8 {
 		t.Errorf("Monday 23h: start %v ongoing %v", mon.Start[23], mon.Ongoing[23])
 	}
 	ds := mondays(12)
@@ -131,7 +149,7 @@ func TestMidnightIsNotAStartOrEnd(t *testing.T) {
 			t.Errorf("Tuesday start[%d] = %v; 0:00 is not a start", h, p)
 		}
 	}
-	if tue.End[0]+tue.End[1] < 0.5 || tue.Ongoing[0] < 0.5 {
+	if tue.End[1] < 0.8 || tue.Ongoing[0] < 0.8 {
 		t.Errorf("Tuesday: end 0h %v 1h %v ongoing 0h %v", tue.End[0], tue.End[1], tue.Ongoing[0])
 	}
 }

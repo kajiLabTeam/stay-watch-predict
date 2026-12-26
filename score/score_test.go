@@ -2,7 +2,6 @@ package score
 
 import (
 	"math"
-	"math/rand"
 	"testing"
 	"time"
 
@@ -15,65 +14,6 @@ func normal(mean, std float64) CDF {
 }
 
 func hm(h, m int) float64 { return float64(h*60 + m) }
-
-// enumerate computes P(Σ X_i ≥ m) by listing all outcomes.
-func enumerate(ps []float64, m int) float64 {
-	var total float64
-	for mask := 0; mask < 1<<len(ps); mask++ {
-		pr, k := 1.0, 0
-		for i, p := range ps {
-			if mask&(1<<i) != 0 {
-				pr *= p
-				k++
-			} else {
-				pr *= 1 - p
-			}
-		}
-		if k >= m {
-			total += pr
-		}
-	}
-	return total
-}
-
-func TestAtLeastMatchesEnumeration(t *testing.T) {
-	rng := rand.New(rand.NewSource(1))
-	for trial := 0; trial < 200; trial++ {
-		n := rng.Intn(9)
-		ps := make([]float64, n)
-		for i := range ps {
-			ps[i] = rng.Float64()
-		}
-		for m := 0; m <= n+1; m++ {
-			got, want := AtLeast(ps, m), enumerate(ps, m)
-			if math.Abs(got-want) > 1e-12 {
-				t.Fatalf("ps=%v m=%d: got %v want %v", ps, m, got, want)
-			}
-		}
-	}
-}
-
-func TestScore(t *testing.T) {
-	usual := []float64{0.5, 0.5}
-	// A later day: today = usual, the score is the activity's probability.
-	if got := Score(usual, usual, 2, 0.4); math.Abs(got-0.4) > 1e-12 {
-		t.Fatalf("same turnout: got %v, want 0.4", got)
-	}
-	// Both in the room: P_today = 1, P_usual = 0.25, so 0.1 × 4.
-	if got := Score([]float64{1, 1}, usual, 2, 0.1); math.Abs(got-0.4) > 1e-12 {
-		t.Fatalf("both here: got %v, want 0.4", got)
-	}
-	// One not coming: no game.
-	if got := Score([]float64{1, 0}, usual, 2, 0.4); got != 0 {
-		t.Fatalf("one missing: got %v, want 0", got)
-	}
-	if got := Score([]float64{1, 1}, usual, 2, 0.5); got != 1 {
-		t.Fatalf("cap: got %v, want 1", got)
-	}
-	if got := Score([]float64{1, 1}, []float64{0, 0}, 2, 0.3); got != 0.3 {
-		t.Fatalf("usual 0: got %v, want 0.3", got)
-	}
-}
 
 // A member who usually goes home around 18:30.
 var leaves1830 = Member{R: 0.9, Visit: normal(hm(10, 0), 30), Depart: normal(hm(18, 30), 15)}
