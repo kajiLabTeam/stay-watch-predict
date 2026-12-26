@@ -33,13 +33,13 @@ func TestSinglePointIsStep(t *testing.T) {
 }
 
 // Repeated identical times used to give a zero-width component and a
-// step-shaped CDF; with the 15-minute floor the CDF is smooth.
+// step-shaped CDF; with the floor MinStd the CDF is smooth.
 func TestIdenticalTimesAreSmooth(t *testing.T) {
 	m, _ := Fit(repeat(hm(9, 0), 5))
 	if got := m.CDF(hm(9, 0)); math.Abs(got-0.5) > 1e-9 {
 		t.Fatalf("CDF at the point = %v, want 0.5", got)
 	}
-	if got := m.CDF(hm(9, 15)); math.Abs(got-NormalCDF(1, 0, 1)) > 1e-9 {
+	if got := m.CDF(hm(9, 0) + MinStd); math.Abs(got-NormalCDF(1, 0, 1)) > 1e-9 {
 		t.Fatalf("CDF one floor-std later = %v", got)
 	}
 }
@@ -96,8 +96,9 @@ func TestMinutesKeepsSeconds(t *testing.T) {
 }
 
 func TestPersonQuantities(t *testing.T) {
-	visit, _ := Fit(repeat(hm(10, 0), 10))
-	depart, _ := Fit(repeat(hm(18, 0), 10))
+	// σ = 15 minutes, so "20 minutes late" is clearly late.
+	visit, _ := FitFloor(repeat(hm(10, 0), 10), 15)
+	depart, _ := FitFloor(repeat(hm(18, 0), 10), 15)
 	p := Person{R: 0.8, Visit: visit, Depart: depart}
 
 	if got := p.Visited(hm(23, 59)); math.Abs(got-0.8) > 1e-6 {

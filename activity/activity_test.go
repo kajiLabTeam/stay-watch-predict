@@ -43,6 +43,8 @@ func forecast(t *testing.T, ls ...[]session.Log) Day {
 	today := ds[len(ds)-1].AddDate(0, 0, 7)
 	opt := DefaultOptions
 	opt.Weighting = days.Uniform{}
+	// The checks below are worked out for σ = 15 minutes.
+	opt.MinStd = 15
 	return Forecast(ls, nil, today, time.Monday, opt)
 }
 

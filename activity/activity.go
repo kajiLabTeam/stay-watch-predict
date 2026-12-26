@@ -12,7 +12,7 @@
 // its past distribution on the weekday, each session's start and end
 // follow GMMs fitted to past sessions (layer 2), and its duration follows
 // the past durations themselves. The duration is not a GMM because the
-// GMM's 15-minute floor on σ, meant for detection delay in clock times,
+// GMM's floor on σ (gmm.MinStd), meant for clock times,
 // would stretch a 10-minute session past MinOngoing. Sessions
 // are taken as independent, so for a quantity whose chance per session
 // is q,
@@ -52,7 +52,7 @@ type Options struct {
 	MinStd float64
 }
 
-// DefaultOptions are the shared defaults: half-life 8 weeks, the shared
+// DefaultOptions are the shared defaults: half-life days.DefaultHalfLifeWeeks, the shared
 // prior rate.DefaultPrior and the floor gmm.MinStd.
 var DefaultOptions = Options{
 	Weighting: days.HalfLife{Weeks: days.DefaultHalfLifeWeeks},
