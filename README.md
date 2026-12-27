@@ -134,6 +134,15 @@ go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-10-01 -to 2026-12-20 <�
 python3 brier_ci.py eval/predictions.csv --by-month
 ```
 
+### システムの運用の前後の比較（`effect.py`）
+
+運用の前後を両方含む期間で検証コマンドを回し、`effect.py` で比べる。在室・活動の頻度と時間（開室日 1 日あたり）、在室あたりの活動、「実際 − 予測」を、週単位のブロック・ブートストラップの区間つきで出す。`--prev` に前年の同じ時期を回した dir を渡すと、在室の季節の変化も比べる。
+
+```sh
+go run . -backend-dsn "$B" -slackbot-dsn "$S" -from 2026-02-02 -to 2026-12-25 -methods layer12 -out effect
+python3 effect.py effect --change 2026-08-03 --weekly effect/weekly.csv > effect/report.md
+```
+
 `sweep.py` は、量 × 範囲ごとの Brier を基準の候補で割った値（相対 Brier）を、量 × 範囲について単純に平均し、いちばん小さい候補を選ぶ。この選び方は、結果を見る前に決めておくためにスクリプトに書いてある。
 
 評価期間の各日も、学習にはその日より前の全データ（選択期間を含む）を使う。分けるのは評価する日だけ。
