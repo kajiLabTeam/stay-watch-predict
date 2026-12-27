@@ -63,7 +63,7 @@ func main() {
 		alpha       = flag.Float64("alpha", rate.DefaultPrior.Alpha, "Beta prior α")
 		beta        = flag.Float64("beta", rate.DefaultPrior.Beta, "Beta prior β")
 		minStd      = flag.Float64("min-std", gmm.MinStd, "floor on the std of every time-of-day GMM, in minutes")
-		actSmooth   = flag.Bool("activity-smooth", false, "smooth the activities' hourly shares with a GMM")
+		actSmooth   = flag.Bool("activity-smooth", true, "smooth the activities' hourly shares with a GMM (-activity-smooth=false: the share as counted)")
 		fromHour    = flag.Int("from-hour", 8, "first evaluated hour")
 		toHour      = flag.Int("to-hour", 22, "evaluated hours end before this hour")
 		out         = flag.String("out", "out", "output directory")
