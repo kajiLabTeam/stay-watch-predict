@@ -15,7 +15,7 @@
 // where d runs over the past days of the weekday on which the activity
 // happened and w_d is the shared recency weight.
 //
-// With Options.Smooth the share is smoothed over neighbouring hours: a
+// With Options.Smooth (the default) the share is smoothed over neighbouring hours: a
 // GMM (gmm.FitFloor, the shared floor MinStd) is fitted to the hours that
 // had it (at H:30, one point per day and hour), and
 //
@@ -61,10 +61,15 @@ type Options struct {
 }
 
 // DefaultOptions are the shared defaults: half-life
-// days.DefaultHalfLifeWeeks and the prior rate.DefaultPrior.
+// days.DefaultHalfLifeWeeks, the prior rate.DefaultPrior, and the hourly
+// share smoothed with a GMM with the floor gmm.MinStd. Smoothing was
+// chosen on the selection period (2026-06 to 09) with sweep.py: 0.8–2.3%
+// lower Brier for every activity quantity than the share as counted.
 var DefaultOptions = Options{
 	Weighting: days.HalfLife{Weeks: days.DefaultHalfLifeWeeks},
 	Prior:     rate.DefaultPrior,
+	Smooth:    true,
+	MinStd:    gmm.MinStd,
 }
 
 // Day is the forecast of an activity for one weekday.

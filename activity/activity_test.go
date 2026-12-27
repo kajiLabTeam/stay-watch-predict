@@ -43,6 +43,9 @@ func forecast(t *testing.T, ls ...[]session.Log) Day {
 	today := ds[len(ds)-1].AddDate(0, 0, 7)
 	opt := DefaultOptions
 	opt.Weighting = days.Uniform{}
+	// The checks below are on the share as counted; TestSmooth covers
+	// the smoothing.
+	opt.Smooth = false
 	return Forecast(ls, nil, today, time.Monday, opt)
 }
 
